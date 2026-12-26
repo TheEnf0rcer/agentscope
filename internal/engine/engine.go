@@ -19,19 +19,22 @@ import (
 	"github.com/TheEnf0rcer/agentscope/internal/inventory"
 	"github.com/TheEnf0rcer/agentscope/internal/policy"
 	"github.com/TheEnf0rcer/agentscope/internal/redact"
+	"github.com/TheEnf0rcer/agentscope/internal/registry"
 	"github.com/TheEnf0rcer/agentscope/internal/store"
 	"github.com/TheEnf0rcer/agentscope/internal/tracing"
 )
 
 // Engine coordinates policy, approvals, traffic capture, events, and broadcasts.
 type Engine struct {
-	st      store.Store
-	pol     *policy.Engine
-	cfg     *config.Config
-	hub     *events.Hub
-	gate    *approval.Gate
-	red     *redact.Live
-	nowFunc func() time.Time
+	st        store.Store
+	pol       *policy.Engine
+	cfg       *config.Config
+	hub       *events.Hub
+	gate      *approval.Gate
+	red       *redact.Live
+	reg       *registry.Service
+	nowFunc   func() time.Time
+	eventHook func(domain.Event)
 }
 
 // New creates an execution engine.
@@ -40,6 +43,21 @@ func New(st store.Store, pol *policy.Engine, cfg *config.Config, hub *events.Hub
 		st: st, pol: pol, cfg: cfg, hub: hub, gate: gate,
 		red:     redact.NewLive(pol.Redactor()),
 		nowFunc: func() time.Time { return time.Now().UTC() },
+	}
+}
+
+// SetRegistry wires the agent registry so approved calls can be revalidated against
+// current agent status, role, and credential state before execution.
+func (e *Engine) SetRegistry(reg *registry.Service) { e.reg = reg }
+
+// SetEventHook registers a non-blocking observer for newly created or updated events.
+// Provenance tracking uses it; handlers must not block inside the hook.
+func (e *Engine) SetEventHook(fn func(domain.Event)) { e.eventHook = fn }
+
+func (e *Engine) publishEvent(ev domain.Event) {
+	e.hub.Publish("event.created", ev)
+	if e.eventHook != nil {
+		e.eventHook(ev)
 	}
 }
 
@@ -69,6 +87,9 @@ type InvocationInput struct {
 	ToolName          string
 	Role              string
 	AgentID           string
+	AgentName         string
+	IdentityTrusted   bool
+	AuthMethod        string
 	SessionID         string
 	TraceID           string
 	ParentSpanID      string
@@ -152,7 +173,11 @@ func (e *Engine) BeginInvocation(ctx context.Context, in InvocationInput) (*Invo
 		in.Arguments = json.RawMessage("{}")
 	}
 	start := e.now()
-	if err := e.st.UpsertAgent(ctx, domain.Agent{ID: in.AgentID, Name: in.AgentID, FirstSeen: start, LastSeen: start}); err != nil {
+	agentName := in.AgentName
+	if strings.TrimSpace(agentName) == "" {
+		agentName = in.AgentID
+	}
+	if err := e.st.UpsertAgent(ctx, domain.Agent{ID: in.AgentID, Name: agentName, FirstSeen: start, LastSeen: start}); err != nil {
 		return nil, fmt.Errorf("upsert agent: %w", err)
 	}
 	if err := e.st.UpsertSession(ctx, domain.Session{ID: in.SessionID, AgentID: in.AgentID, Role: in.Role, FirstSeen: start, LastSeen: start, Status: "active"}); err != nil {
@@ -260,17 +285,19 @@ func (e *Engine) BeginInvocation(ctx context.Context, in InvocationInput) (*Invo
 		SessionID: trf.SessionID, AgentID: trf.AgentID, ServerID: trf.ServerID, TrafficID: trf.ID,
 		DecisionID: decision.ID, Type: domain.EventToolRequest, Title: "Tool request: " + in.ToolName,
 		Summary:   fmt.Sprintf("Requested %s on %s via %s.", in.ToolName, in.ServerID, in.Transport),
-		Timestamp: start, Status: "info", Risk: res.Risk,
+		Timestamp: start, Status: "info", Risk: res.Risk, Origin: domain.EventOriginProxyObserved,
 		Attributes: e.redactedJSON(map[string]any{
 			"tool": in.ToolName, "server_id": in.ServerID, "transport": in.Transport, "method": in.Method,
 			"arguments": e.redactedValue(in.Arguments, 32768), "untrusted": in.Untrusted, "source": "proxy",
+			"trust_label_source": "caller_declared", "trust_label_verified": false,
+			"agent_id": in.AgentID, "agent_name": agentName, "identity_trusted": in.IdentityTrusted, "auth_method": in.AuthMethod,
 		}),
 	}
 	if err := e.st.CreateEvent(ctx, toolReqEvent); err != nil {
 		return nil, fmt.Errorf("create tool_request event: %w", err)
 	}
 	state.ToolRequestEvent = toolReqEvent
-	e.hub.Publish("event.created", *toolReqEvent)
+	e.publishEvent(*toolReqEvent)
 
 	// Policy evaluation event.
 	policyStatus := "ok"
@@ -286,6 +313,7 @@ func (e *Engine) BeginInvocation(ctx context.Context, in InvocationInput) (*Invo
 		DecisionID: decision.ID, Type: domain.EventPolicyEvaluation,
 		Title:   "Policy evaluation: " + res.Effect,
 		Summary: res.Explanation, Timestamp: e.now(), DurationMS: evalDur, Status: policyStatus, Risk: res.Risk,
+		Origin: domain.EventOriginProxyObserved,
 		Attributes: e.redactedJSON(map[string]any{
 			"decision_id": decision.ID, "effect": res.Effect, "action": res.Action, "mode": res.Mode,
 			"reason_code": res.ReasonCode, "explanation": res.Explanation, "rule": res.Rule, "observed_only": res.ObservedOnly,
@@ -295,7 +323,7 @@ func (e *Engine) BeginInvocation(ctx context.Context, in InvocationInput) (*Invo
 		return nil, fmt.Errorf("create policy_evaluation event: %w", err)
 	}
 	state.PolicyEvent = policyEvent
-	e.hub.Publish("event.created", *policyEvent)
+	e.publishEvent(*policyEvent)
 
 	if res.Disposition == domain.DispBlocked {
 		decision.LatencyMS = maxInt64(e.now().Sub(start).Milliseconds(), 0)
@@ -329,7 +357,7 @@ func (e *Engine) BeginInvocation(ctx context.Context, in InvocationInput) (*Invo
 			ID: ids.New("evt"), TraceID: trf.TraceID, SpanID: tracing.NewSpanID(), ParentSpanID: policyEvent.SpanID,
 			SessionID: trf.SessionID, AgentID: trf.AgentID, ServerID: trf.ServerID, TrafficID: trf.ID,
 			DecisionID: decision.ID, Type: domain.EventApprovalDecision, Title: "Approval requested: " + in.ToolName,
-			Summary: res.Explanation, Timestamp: now, Status: "pending", Risk: res.Risk,
+			Summary: res.Explanation, Timestamp: now, Status: "pending", Risk: res.Risk, Origin: domain.EventOriginProxyObserved,
 			Attributes: e.redactedJSON(map[string]any{
 				"approval_id": apr.ID, "decision_id": decision.ID, "status": "pending",
 				"expires_at": domain.FormatTime(apr.ExpiresAt), "reason": res.Explanation,
@@ -339,7 +367,7 @@ func (e *Engine) BeginInvocation(ctx context.Context, in InvocationInput) (*Invo
 			return nil, fmt.Errorf("create approval_decision event: %w", err)
 		}
 		state.ApprovalEvent = approvalEvent
-		e.hub.Publish("event.created", *approvalEvent)
+		e.publishEvent(*approvalEvent)
 
 		trf.PolicyDisposition = domain.DispPending
 		trf.ResponseStatus = domain.RespPending
@@ -362,6 +390,21 @@ func (e *Engine) BeginInvocation(ctx context.Context, in InvocationInput) (*Invo
 		e.finishApprovalEvent(state, status)
 
 		if status == domain.ApprovalApproved {
+			if ok, code, msg := e.revalidateApproved(ctx, state); !ok {
+				// Agent status, role, credential, or policy changed while the approval was
+				// pending. The reviewer's approval no longer authorises execution.
+				decision.Disposition = domain.DispBlocked
+				decision.ReasonCode = code
+				decision.Explanation = msg
+				_ = e.st.UpdateDecision(ctx, decision)
+				trf.PolicyDisposition = domain.DispBlocked
+				pctx, cancelPersist := persistCtx(ctx)
+				defer cancelPersist()
+				if err := e.finalizeBlocked(pctx, state, -32010, "approval_invalidated", "Approval invalidated: "+msg, http.StatusForbidden); err != nil {
+					return nil, err
+				}
+				return state, nil
+			}
 			trf.ResponseStatus = domain.RespPending
 			if err := e.st.UpdateTraffic(ctx, trf); err != nil {
 				return nil, err
@@ -373,6 +416,11 @@ func (e *Engine) BeginInvocation(ctx context.Context, in InvocationInput) (*Invo
 		pctx, cancelPersist := persistCtx(ctx)
 		defer cancelPersist()
 		code, errCode, msg := approvalFailure(status)
+		if status == domain.ApprovalRejected && state.ApprovalID != "" {
+			if apr, err := e.st.GetApproval(pctx, state.ApprovalID); err == nil && strings.HasPrefix(apr.Note, "invalidated:") {
+				code, errCode, msg = -32010, "approval_invalidated", "Approval invalidated: "+strings.TrimSpace(strings.TrimPrefix(apr.Note, "invalidated:"))
+			}
+		}
 		if err := e.finalizeBlocked(pctx, state, code, errCode, msg, http.StatusForbidden); err != nil {
 			return nil, err
 		}
@@ -390,6 +438,71 @@ func (e *Engine) BeginInvocation(ctx context.Context, in InvocationInput) (*Invo
 	e.hub.Publish("traffic.updated", trf.Summary(in.ServerName))
 	state.Allowed = true
 	return state, nil
+}
+
+// revalidateApproved re-checks the agent registration and the active policy after a
+// reviewer approves a pending call. It returns false with a reason code and message when
+// the approved call must not execute. It never contacts an upstream.
+func (e *Engine) revalidateApproved(ctx context.Context, state *InvocationState) (bool, string, string) {
+	pctx, cancel := persistCtx(ctx)
+	defer cancel()
+	trf := state.Traffic
+	role := state.Input.Role
+	if e.reg != nil {
+		a, err := e.st.GetRegisteredAgent(pctx, trf.AgentID)
+		switch {
+		case err == nil:
+			now := e.now()
+			a.RefreshStatus(now)
+			if !a.Enabled {
+				return false, "agent_disabled", "The agent was disabled while the approval was pending."
+			}
+			if a.ExpiresAt != nil && !now.Before(*a.ExpiresAt) {
+				return false, "agent_expired", "The agent expired while the approval was pending."
+			}
+			if state.Input.AuthMethod == "agent_credential" && a.CredentialHash == "" && a.Credential.RevokedAt != nil {
+				return false, "agent_credential_revoked", "The agent credential was revoked while the approval was pending."
+			}
+			if a.Role != "" {
+				role = a.Role
+			}
+		case errors.Is(err, store.ErrNotFound):
+			if e.cfg != nil && e.cfg.Agents.AuthMode == domain.AgentAuthRequired && state.Input.AuthMethod == "agent_credential" {
+				return false, "agent_not_registered", "The agent is no longer registered."
+			}
+		default:
+			return false, "revalidation_failed", "Could not revalidate the agent registration."
+		}
+	}
+	snap := e.pol.Snapshot()
+	counts, err := e.st.EvalCounts(pctx, domain.EvalCountQuery{
+		SessionID: trf.SessionID, ToolName: trf.ToolName, Now: e.now(), WindowSeconds: evalWindowSeconds(snap.Policy),
+	})
+	if err != nil {
+		return false, "revalidation_failed", "Could not revalidate the policy decision."
+	}
+	evalIn := policy.EvalInput{
+		Tool: trf.ToolName, ServerID: trf.ServerID, AgentID: trf.AgentID, SessionID: trf.SessionID, Role: role,
+		Arguments: state.Input.Arguments, Untrusted: state.Input.Untrusted, Counts: counts,
+	}
+	if t := state.Tool; t != nil {
+		evalIn.OwnerRisk, evalIn.ToolReadOnly, evalIn.Destination, evalIn.InputSchema = t.OwnerRisk, t.ReadOnly, t.Destination, t.InputSchema
+	}
+	res, err := e.pol.Evaluate(pctx, evalIn)
+	if err != nil {
+		return false, "revalidation_failed", "Could not revalidate the policy decision."
+	}
+	if res.Disposition == domain.DispBlocked {
+		if role != state.Input.Role {
+			return false, "role_changed", fmt.Sprintf("The agent role changed to %q and the call is no longer allowed: %s", role, res.Explanation)
+		}
+		return false, "approval_revalidation_denied", "The policy changed while the approval was pending: " + res.Explanation
+	}
+	if role != trf.Role {
+		trf.Role = role
+		state.Input.Role = role
+	}
+	return true, "", ""
 }
 
 // FinishInvocation records the upstream outcome for an invoked call.
@@ -457,7 +570,7 @@ func (e *Engine) FinishInvocation(ctx context.Context, state *InvocationState, o
 			SessionID: trf.SessionID, AgentID: trf.AgentID, ServerID: trf.ServerID, TrafficID: trf.ID,
 			DecisionID: state.Decision.ID, Type: domain.EventToolResponse,
 			Title: "Tool response: " + trf.ToolName, Summary: summary, Timestamp: e.now(), DurationMS: duration,
-			Status: respStatus, Risk: trf.Risk,
+			Status: respStatus, Risk: trf.Risk, Origin: domain.EventOriginProxyObserved,
 			Attributes: e.redactedJSON(map[string]any{
 				"traffic_id": trf.ID, "decision_id": state.Decision.ID, "http_status": trf.HTTPStatus,
 				"upstream_status": trf.UpstreamStatus, "response_status": trf.ResponseStatus,
@@ -467,7 +580,7 @@ func (e *Engine) FinishInvocation(ctx context.Context, state *InvocationState, o
 		if err := e.st.CreateEvent(ctx, respEvent); err != nil {
 			return err
 		}
-		e.hub.Publish("event.created", *respEvent)
+		e.publishEvent(*respEvent)
 
 		if state.ToolRequestEvent != nil {
 			state.ToolRequestEvent.Status = respStatus
@@ -475,7 +588,7 @@ func (e *Engine) FinishInvocation(ctx context.Context, state *InvocationState, o
 			if err := e.st.UpdateEvent(ctx, state.ToolRequestEvent); err != nil {
 				return err
 			}
-			e.hub.Publish("event.created", *state.ToolRequestEvent)
+			e.publishEvent(*state.ToolRequestEvent)
 		}
 		if state.Tool != nil && state.Tool.MemoryIntegration != "" || strings.HasPrefix(trf.ToolName, "memory.") {
 			memEvent := &domain.Event{
@@ -483,7 +596,7 @@ func (e *Engine) FinishInvocation(ctx context.Context, state *InvocationState, o
 				SessionID: trf.SessionID, AgentID: trf.AgentID, ServerID: trf.ServerID, TrafficID: trf.ID,
 				DecisionID: state.Decision.ID, Type: domain.EventMemoryOperation,
 				Title: "Memory operation: " + trf.ToolName, Summary: summary, Timestamp: e.now(), DurationMS: duration,
-				Status: respStatus, Risk: trf.Risk,
+				Status: respStatus, Risk: trf.Risk, Origin: domain.EventOriginProxyObserved,
 				Attributes: e.redactedJSON(map[string]any{
 					"traffic_id": trf.ID, "tool": trf.ToolName, "session_id": trf.SessionID,
 					"integration": memoryIntegration(state.Tool), "response_status": trf.ResponseStatus,
@@ -492,7 +605,7 @@ func (e *Engine) FinishInvocation(ctx context.Context, state *InvocationState, o
 			if err := e.st.CreateEvent(ctx, memEvent); err != nil {
 				return err
 			}
-			e.hub.Publish("event.created", *memEvent)
+			e.publishEvent(*memEvent)
 		}
 	}
 	e.hub.Publish("traffic.updated", trf.Summary(state.Input.ServerName))
@@ -571,7 +684,7 @@ func (e *Engine) finalizeBlocked(ctx context.Context, state *InvocationState, rp
 		SessionID: trf.SessionID, AgentID: trf.AgentID, ServerID: trf.ServerID, TrafficID: trf.ID,
 		DecisionID: state.Decision.ID, Type: domain.EventToolResponse,
 		Title: "Tool response blocked: " + trf.ToolName, Summary: message + ". " + summary,
-		Timestamp: e.now(), DurationMS: duration, Status: evStatus, Risk: state.Decision.Risk,
+		Timestamp: e.now(), DurationMS: duration, Status: evStatus, Risk: state.Decision.Risk, Origin: domain.EventOriginProxyObserved,
 		Attributes: e.redactedJSON(map[string]any{
 			"traffic_id": trf.ID, "decision_id": state.Decision.ID, "error_code": rpcCode, "error": errorCode,
 			"reason_code": state.Decision.ReasonCode, "explanation": state.Decision.Explanation, "http_status": httpStatus,
@@ -580,14 +693,14 @@ func (e *Engine) finalizeBlocked(ctx context.Context, state *InvocationState, rp
 	if err := e.st.CreateEvent(ctx, respEvent); err != nil {
 		return err
 	}
-	e.hub.Publish("event.created", *respEvent)
+	e.publishEvent(*respEvent)
 	if state.ToolRequestEvent != nil {
 		state.ToolRequestEvent.Status = evStatus
 		state.ToolRequestEvent.DurationMS = duration
 		if err := e.st.UpdateEvent(ctx, state.ToolRequestEvent); err != nil {
 			return err
 		}
-		e.hub.Publish("event.created", *state.ToolRequestEvent)
+		e.publishEvent(*state.ToolRequestEvent)
 	}
 	if err := e.st.RecordToolObservation(ctx, trf.ServerID, trf.ToolName, now, false); err != nil {
 		return err
@@ -637,7 +750,7 @@ func (e *Engine) finishApprovalEvent(state *InvocationState, status string) {
 	}
 	ev.Attributes = e.redactedJSON(attrs)
 	_ = e.st.UpdateEvent(pctx, ev)
-	e.hub.Publish("event.created", *ev)
+	e.publishEvent(*ev)
 }
 
 func (e *Engine) failPending(ctx context.Context, state *InvocationState, message string) {

@@ -17,29 +17,37 @@ import (
 
 	"github.com/TheEnf0rcer/agentscope/internal/approval"
 	"github.com/TheEnf0rcer/agentscope/internal/auth"
+	"github.com/TheEnf0rcer/agentscope/internal/classification"
 	"github.com/TheEnf0rcer/agentscope/internal/config"
 	"github.com/TheEnf0rcer/agentscope/internal/engine"
 	"github.com/TheEnf0rcer/agentscope/internal/events"
 	"github.com/TheEnf0rcer/agentscope/internal/ids"
 	"github.com/TheEnf0rcer/agentscope/internal/inventory"
 	"github.com/TheEnf0rcer/agentscope/internal/lab"
+	"github.com/TheEnf0rcer/agentscope/internal/permission"
+	"github.com/TheEnf0rcer/agentscope/internal/policy"
+	"github.com/TheEnf0rcer/agentscope/internal/provenance"
 	"github.com/TheEnf0rcer/agentscope/internal/proxy"
+	"github.com/TheEnf0rcer/agentscope/internal/registry"
 	"github.com/TheEnf0rcer/agentscope/internal/store"
 	"github.com/TheEnf0rcer/agentscope/internal/webui"
 )
 
 // Deps are the collaborators used by the API server.
 type Deps struct {
-	Cfg       *config.Config
-	Store     store.Store
-	Hub       *events.Hub
-	Engine    *engine.Engine
-	Gate      *approval.Gate
-	Inventory *inventory.Service
-	Proxy     *proxy.Manager
-	Lab       *lab.Runner
-	Logger    *slog.Logger
-	Now       func() time.Time
+	Cfg        *config.Config
+	Store      store.Store
+	Hub        *events.Hub
+	Engine     *engine.Engine
+	Gate       *approval.Gate
+	Inventory  *inventory.Service
+	Proxy      *proxy.Manager
+	Lab        *lab.Runner
+	Registry   *registry.Service
+	Permission *permission.Service
+	Provenance *provenance.Service
+	Logger     *slog.Logger
+	Now        func() time.Time
 }
 
 // Server holds API dependencies and route handlers.
@@ -56,6 +64,10 @@ type Server struct {
 	nowFn        func() time.Time
 	static       http.Handler
 	operatorAuth *auth.Service
+	reg          *registry.Service
+	perm         *permission.Service
+	prov         *provenance.Service
+	loginLimiter *loginLimiter
 }
 
 // New creates an API server.
@@ -78,10 +90,66 @@ func New(d Deps) *Server {
 		authEnabled = d.Cfg.Auth.Enabled
 		operatorToken = d.Cfg.Auth.Token
 	}
+	var pol *policy.Engine
+	if d.Engine != nil {
+		pol = d.Engine.Policy()
+	}
+	reg := d.Registry
+	if reg == nil {
+		reg = registry.NewService(d.Store, pol, d.Hub, log, nowFn)
+	}
+	perm := d.Permission
+	if perm == nil {
+		perm = permission.NewService(d.Store, pol, d.Hub, log, nowFn)
+	}
+	loginMax, loginWindow := 10, 5*time.Minute
+	if d.Cfg != nil {
+		if d.Cfg.Auth.LoginMaxAttempts > 0 {
+			loginMax = d.Cfg.Auth.LoginMaxAttempts
+		}
+		if d.Cfg.Auth.LoginWindow.Std() > 0 {
+			loginWindow = d.Cfg.Auth.LoginWindow.Std()
+		}
+	}
+	prov := d.Provenance
+	if prov == nil && d.Store != nil {
+		ccfg := classification.Config{}
+		opts := provenance.Options{Enabled: false, QueueSize: 1024, IncompleteAfter: 30 * time.Second, RetentionDays: 30}
+		if d.Cfg != nil {
+			ccfg = d.Cfg.Classification
+			opts.Enabled = d.Cfg.Provenance.Enabled
+			if d.Cfg.Provenance.QueueSize > 0 {
+				opts.QueueSize = d.Cfg.Provenance.QueueSize
+			}
+			if d.Cfg.Provenance.IncompleteAfter.Std() > 0 {
+				opts.IncompleteAfter = d.Cfg.Provenance.IncompleteAfter.Std()
+			}
+			opts.RetentionDays = d.Cfg.Provenance.RetentionDays
+		}
+		clf, cerr := classification.New(ccfg)
+		if cerr != nil {
+			clf, _ = classification.New(classification.LabConfig())
+		}
+		opts.RedactionFields = func() []string {
+			if pol != nil {
+				return pol.Redactor().SensitiveFields()
+			}
+			return nil
+		}
+		opts.ScrubText = func(s string) string {
+			if pol != nil {
+				return pol.Redactor().String(s)
+			}
+			return s
+		}
+		opts.Hub = d.Hub
+		prov = provenance.New(d.Store, clf, opts)
+	}
 	return &Server{
 		cfg: d.Cfg, st: d.Store, hub: d.Hub, eng: d.Engine, gate: d.Gate, inv: d.Inventory, proxy: d.Proxy,
 		lab: d.Lab, log: log, nowFn: nowFn, static: webui.Handler(),
 		operatorAuth: auth.NewService(operatorToken, sessionTTL, authEnabled, nowFn),
+		reg:          reg, perm: perm, prov: prov, loginLimiter: newLoginLimiter(loginMax, loginWindow),
 	}
 }
 
@@ -96,7 +164,16 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/auth/logout", only("POST", s.handleAuthLogout))
 	mux.HandleFunc("/api/v1/audit", only("GET", s.handleAuditList))
 	mux.HandleFunc("/api/v1/audit/export", only("GET", s.handleAuditExport))
+	mux.HandleFunc("/api/v1/agents", s.handleAgentsCollection)
+	mux.HandleFunc("/api/v1/agents/", s.handleAgentSubroute)
+	mux.HandleFunc("/api/v1/permission-matrix", only("GET", s.handlePermissionMatrix))
+	mux.HandleFunc("/api/v1/permission-drift", only("GET", s.handlePermissionDrift))
+	mux.HandleFunc("/api/v1/permission-snapshots/", only("GET", s.handlePermissionSnapshotRoute))
 	mux.HandleFunc("/api/v1/dashboard", only("GET", s.handleDashboard))
+	mux.HandleFunc("/api/v1/provenance/graph", only("GET", s.handleProvenanceGraph))
+	mux.HandleFunc("/api/v1/provenance/nodes/", only("GET", s.handleProvenanceNode))
+	mux.HandleFunc("/api/v1/provenance/analysis/", only("GET", s.handleProvenanceAnalysisGet))
+	mux.HandleFunc("/api/v1/provenance/reanalyze/", only("POST", s.handleProvenanceReanalyze))
 	mux.HandleFunc("/api/v1/traffic", only("GET", s.handleTrafficList))
 	mux.HandleFunc("/api/v1/traffic/export", only("GET", s.handleTrafficExport))
 	mux.HandleFunc("/api/v1/traffic/", only("GET", s.handleTrafficDetailRoute))

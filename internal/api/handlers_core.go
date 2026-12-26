@@ -13,6 +13,7 @@ import (
 
 	"github.com/TheEnf0rcer/agentscope/internal/domain"
 	"github.com/TheEnf0rcer/agentscope/internal/ids"
+	"github.com/TheEnf0rcer/agentscope/internal/registry"
 	"github.com/TheEnf0rcer/agentscope/internal/store"
 	"github.com/TheEnf0rcer/agentscope/internal/tracing"
 )
@@ -64,6 +65,11 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	if run, _, err := s.st.LatestLabRun(ctx); err == nil && run != nil {
 		rate := run.PassRate
 		metrics.SecurityTestPassRate = &rate
+	}
+	if pm, perr := s.st.ProvenanceMetrics(ctx); perr == nil {
+		metrics.Provenance = pm
+	} else {
+		s.log.Warn("dashboard provenance metrics failed", "error_class", fmt.Sprintf("%T", perr))
 	}
 
 	// Activity: 12 buckets of 2 hours covering the last 24 hours.
@@ -518,6 +524,14 @@ func diffStrings(a, b []string) []string {
 // ---------- event ingest ----------
 
 func (s *Server) handleEventsIngest(w http.ResponseWriter, r *http.Request) {
+	var agent *domain.RegisteredAgent
+	if s.agentAuthRequired() {
+		var ok bool
+		agent, ok = s.authenticateEventAgent(w, r)
+		if !ok {
+			return
+		}
+	}
 	body, ok := readBody(w, r, 1<<20)
 	if !ok {
 		return
@@ -555,8 +569,36 @@ func (s *Server) handleEventsIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.now()
+	if agent != nil {
+		// Trusted identity always wins over any agent_id supplied in the body.
+		firstSession := ""
+		for i := range inputs {
+			inputs[i].AgentID = agent.ID
+			if firstSession == "" {
+				firstSession = inputs[i].SessionID
+			}
+		}
+		reason, lerr := s.reg.CheckLimits(r.Context(), agent, firstSession)
+		if lerr != nil {
+			s.log.Error("event agent limit check failed", "error_class", fmt.Sprintf("%T", lerr))
+			apiError(w, http.StatusInternalServerError, "internal_error", "Could not check agent limits")
+			return
+		}
+		if reason != "" {
+			s.recordEventAuthFailure(r, agent, reason)
+			code, msg := "agent_quota_exceeded", "Agent request quota exceeded"
+			if reason == registry.ReasonSessionBudgetExceeded {
+				code, msg = "agent_session_budget_exceeded", "Agent session budget exceeded"
+			}
+			w.Header().Set("Retry-After", "60")
+			apiError(w, http.StatusTooManyRequests, code, msg)
+			return
+		}
+	}
 	items := make([]domain.Event, 0, len(inputs))
+	explicitSpans := make([]bool, len(inputs))
 	for i := range inputs {
+		explicitSpans[i] = tracing.ValidSpanID(strings.ToLower(strings.TrimSpace(inputs[i].SpanID)))
 		ev, msg := s.eventFromInput(inputs[i], now)
 		if msg != "" {
 			apiError(w, http.StatusBadRequest, "invalid_request", fmt.Sprintf("events[%d]: %s", i, msg))
@@ -564,19 +606,112 @@ func (s *Server) handleEventsIngest(w http.ResponseWriter, r *http.Request) {
 		}
 		items = append(items, ev)
 	}
-	ptrs := make([]*domain.Event, len(items))
+	// A retry that reuses trace_id and span_id is idempotent: return the stored event
+	// instead of conflicting or creating a second provenance node.
+	existingByKey := map[string]domain.Event{}
 	for i := range items {
-		ptrs[i] = &items[i]
+		if !explicitSpans[i] {
+			continue
+		}
+		traceEvents, lerr := s.st.ListTraceEvents(r.Context(), items[i].TraceID)
+		if lerr != nil {
+			s.log.Error("event replay lookup failed", "error_class", fmt.Sprintf("%T", lerr))
+			apiError(w, http.StatusInternalServerError, "internal_error", "Could not store event")
+			return
+		}
+		for _, existing := range traceEvents {
+			existingByKey[existing.TraceID+"\x00"+existing.SpanID] = existing
+		}
 	}
-	if err := s.st.CreateEvents(r.Context(), ptrs); err != nil {
-		s.log.Error("event ingest failed", "error_class", fmt.Sprintf("%T", err))
-		apiError(w, http.StatusInternalServerError, "internal_error", "Could not store event")
-		return
+	sameEvent := func(a, b domain.Event) bool {
+		return a.Type == b.Type && a.AgentID == b.AgentID && a.SessionID == b.SessionID && a.TrafficID == b.TrafficID
+	}
+	deduplicated := make([]bool, len(items))
+	batchKeys := map[string]domain.Event{}
+	for i := range items {
+		if !explicitSpans[i] {
+			continue
+		}
+		key := items[i].TraceID + "\x00" + items[i].SpanID
+		if existing, ok := existingByKey[key]; ok {
+			if !sameEvent(existing, items[i]) {
+				apiError(w, http.StatusConflict, "event_conflict", "An event with this trace_id and span_id already exists with different content")
+				return
+			}
+			items[i] = existing
+			deduplicated[i] = true
+			continue
+		}
+		if first, ok := batchKeys[key]; ok {
+			if !sameEvent(first, items[i]) {
+				apiError(w, http.StatusConflict, "event_conflict", "Duplicate trace_id and span_id in the batch have different content")
+				return
+			}
+			items[i] = first
+			deduplicated[i] = true
+			continue
+		}
+		batchKeys[key] = items[i]
+	}
+	ptrs := make([]*domain.Event, 0, len(items))
+	for i := range items {
+		if !deduplicated[i] {
+			ptrs = append(ptrs, &items[i])
+		}
+	}
+	if len(ptrs) > 0 {
+		if err := s.st.CreateEvents(r.Context(), ptrs); err != nil {
+			if !errors.Is(err, store.ErrConflict) {
+				s.log.Error("event ingest failed", "error_class", fmt.Sprintf("%T", err))
+				apiError(w, http.StatusInternalServerError, "internal_error", "Could not store event")
+				return
+			}
+			// A concurrent retry won the insert race. Resolve replays against stored rows.
+			for i := range items {
+				if deduplicated[i] || !explicitSpans[i] {
+					continue
+				}
+				traceEvents, lerr := s.st.ListTraceEvents(r.Context(), items[i].TraceID)
+				if lerr != nil {
+					apiError(w, http.StatusInternalServerError, "internal_error", "Could not store event")
+					return
+				}
+				matched := false
+				for _, existing := range traceEvents {
+					if existing.SpanID == items[i].SpanID && sameEvent(existing, items[i]) {
+						items[i] = existing
+						deduplicated[i] = true
+						matched = true
+						break
+					}
+				}
+				if !matched {
+					apiError(w, http.StatusConflict, "event_conflict", "An event with this trace_id and span_id already exists with different content")
+					return
+				}
+			}
+		}
 	}
 	for i := range items {
+		if deduplicated[i] {
+			continue
+		}
 		s.hub.Publish("event.created", items[i])
+		if s.prov != nil {
+			s.prov.NotifyEvent(items[i])
+		}
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{"items": items})
+	writeJSON(w, http.StatusCreated, map[string]any{"items": items, "deduplicated": countTrue(deduplicated)})
+}
+
+func countTrue(flags []bool) int {
+	n := 0
+	for _, f := range flags {
+		if f {
+			n++
+		}
+	}
+	return n
 }
 
 func (s *Server) eventFromInput(in domain.EventInput, now time.Time) (domain.Event, string) {
@@ -646,7 +781,8 @@ func (s *Server) eventFromInput(in domain.EventInput, now time.Time) (domain.Eve
 		ID: ids.New("evt"), TraceID: traceID, SpanID: spanID, ParentSpanID: parentSpanID,
 		SessionID: clip(in.SessionID, 128), AgentID: clip(in.AgentID, 128), ServerID: clip(in.ServerID, 128),
 		TrafficID: clip(in.TrafficID, 128), DecisionID: clip(in.DecisionID, 128), Type: in.Type, Title: title,
-		Summary: summary, Timestamp: ts, DurationMS: dur, Status: status, Risk: risk, Attributes: attrs,
+		Summary: summary, Timestamp: ts, DurationMS: dur, Status: status, Risk: risk,
+		Origin: domain.EventOriginAgentReported, Attributes: attrs,
 	}, ""
 }
 

@@ -14,12 +14,12 @@ import (
 	"github.com/TheEnf0rcer/agentscope/internal/ids"
 )
 
-const findingCols = `id, fingerprint, title, category, severity, confidence, description, component, evidence, expected_behavior, observed_behavior, remediation, status, first_seen, last_seen, occurrences, source`
+const findingCols = `id, fingerprint, title, category, severity, confidence, description, component, agent_id, trace_id, evidence, expected_behavior, observed_behavior, remediation, status, first_seen, last_seen, occurrences, source`
 
 func scanFinding(sc rowScanner) (*domain.Finding, error) {
 	var f domain.Finding
 	var evidence, first, last string
-	if err := sc.Scan(&f.ID, &f.Fingerprint, &f.Title, &f.Category, &f.Severity, &f.Confidence, &f.Description, &f.Component, &evidence,
+	if err := sc.Scan(&f.ID, &f.Fingerprint, &f.Title, &f.Category, &f.Severity, &f.Confidence, &f.Description, &f.Component, &f.AgentID, &f.TraceID, &evidence,
 		&f.ExpectedBehavior, &f.ObservedBehavior, &f.Remediation, &f.Status, &first, &last, &f.Occurrences, &f.Source); err != nil {
 		return nil, err
 	}
@@ -66,8 +66,8 @@ func (s *SQLite) UpsertFinding(ctx context.Context, in *domain.Finding) (*domain
 		if in.Occurrences < 1 {
 			in.Occurrences = 1
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO findings (`+findingCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			in.ID, in.Fingerprint, in.Title, in.Category, in.Severity, in.Confidence, in.Description, in.Component,
+		if _, err := tx.ExecContext(ctx, `INSERT INTO findings (`+findingCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			in.ID, in.Fingerprint, in.Title, in.Category, in.Severity, in.Confidence, in.Description, in.Component, in.AgentID, in.TraceID,
 			ensureJSON(in.Evidence, "{}"), in.ExpectedBehavior, in.ObservedBehavior, in.Remediation, in.Status,
 			domain.FormatTime(in.FirstSeen), domain.FormatTime(in.LastSeen), in.Occurrences, in.Source); err != nil {
 			return nil, false, err
@@ -91,6 +91,8 @@ func (s *SQLite) UpsertFinding(ctx context.Context, in *domain.Finding) (*domain
 		existing.Confidence = firstNonEmpty(in.Confidence, existing.Confidence)
 		existing.Description = firstNonEmpty(in.Description, existing.Description)
 		existing.Component = firstNonEmpty(in.Component, existing.Component)
+		existing.AgentID = firstNonEmpty(in.AgentID, existing.AgentID)
+		existing.TraceID = firstNonEmpty(in.TraceID, existing.TraceID)
 		existing.ExpectedBehavior = firstNonEmpty(in.ExpectedBehavior, existing.ExpectedBehavior)
 		existing.ObservedBehavior = firstNonEmpty(in.ObservedBehavior, existing.ObservedBehavior)
 		existing.Remediation = firstNonEmpty(in.Remediation, existing.Remediation)
@@ -101,8 +103,8 @@ func (s *SQLite) UpsertFinding(ctx context.Context, in *domain.Finding) (*domain
 		if existing.Status == domain.FindingResolved || existing.Status == domain.FindingFalsePos {
 			existing.Status = domain.FindingOpen
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE findings SET title=?, severity=?, confidence=?, description=?, component=?, evidence=?, expected_behavior=?, observed_behavior=?, remediation=?, status=?, first_seen=?, last_seen=?, occurrences=?, source=? WHERE id=?`,
-			existing.Title, existing.Severity, existing.Confidence, existing.Description, existing.Component, ensureJSON(existing.Evidence, "{}"),
+		if _, err := tx.ExecContext(ctx, `UPDATE findings SET title=?, severity=?, confidence=?, description=?, component=?, agent_id=?, trace_id=?, evidence=?, expected_behavior=?, observed_behavior=?, remediation=?, status=?, first_seen=?, last_seen=?, occurrences=?, source=? WHERE id=?`,
+			existing.Title, existing.Severity, existing.Confidence, existing.Description, existing.Component, existing.AgentID, existing.TraceID, ensureJSON(existing.Evidence, "{}"),
 			existing.ExpectedBehavior, existing.ObservedBehavior, existing.Remediation, existing.Status,
 			domain.FormatTime(existing.FirstSeen), domain.FormatTime(existing.LastSeen), existing.Occurrences, existing.Source, existing.ID); err != nil {
 			return nil, false, err
@@ -157,6 +159,14 @@ func findingWhere(f domain.FindingFilter) (string, []any) {
 	if f.Category != "" {
 		conds = append(conds, "category = ?")
 		args = append(args, f.Category)
+	}
+	if agent := strings.TrimSpace(f.AgentID); agent != "" {
+		conds = append(conds, "agent_id = ?")
+		args = append(args, agent)
+	}
+	if trace := strings.TrimSpace(f.TraceID); trace != "" {
+		conds = append(conds, "trace_id = ?")
+		args = append(args, trace)
 	}
 	if q := strings.ToLower(strings.TrimSpace(f.Q)); q != "" {
 		like := "%" + q + "%"

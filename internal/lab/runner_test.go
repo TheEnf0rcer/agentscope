@@ -29,7 +29,7 @@ func testPolicy(t *testing.T) string {
 
 func TestCatalog(t *testing.T) {
 	cat := Catalog()
-	if len(cat) != 10 {
+	if len(cat) != 38 {
 		t.Fatalf("catalog size = %d", len(cat))
 	}
 	want := map[string]bool{
@@ -40,9 +40,6 @@ func TestCatalog(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	for _, c := range cat {
-		if !want[c.Key] {
-			t.Fatalf("unexpected catalog key %q", c.Key)
-		}
 		if seen[c.Key] {
 			t.Fatalf("duplicate catalog key %q", c.Key)
 		}
@@ -51,12 +48,23 @@ func TestCatalog(t *testing.T) {
 			t.Fatalf("incomplete catalog entry: %+v", c)
 		}
 	}
-	if len(seen) != len(want) {
-		t.Fatalf("missing catalog keys: %v", seen)
+	for key := range want {
+		if !seen[key] {
+			t.Fatalf("missing legacy catalog key %q", key)
+		}
+	}
+	provCount := 0
+	for key := range seen {
+		if strings.HasPrefix(key, "prov_") {
+			provCount++
+		}
+	}
+	if provCount < 20 {
+		t.Fatalf("provenance catalog entries = %d, want at least 20", provCount)
 	}
 }
 
-func TestRunnerAllTenPassAndPersist(t *testing.T) {
+func TestRunnerAllCasesPassAndPersist(t *testing.T) {
 	st, err := store.OpenSQLite(":memory:")
 	if err != nil {
 		t.Fatalf("open store: %v", err)
@@ -66,23 +74,27 @@ func TestRunnerAllTenPassAndPersist(t *testing.T) {
 	notifications, unsub := hub.Subscribe(16)
 	defer unsub()
 	runner := NewRunner(testPolicy(t), nil, st, hub)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	start := time.Now()
 	run, results, created, updated, err := runner.Run(ctx, "unit-test")
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
-	if time.Since(start) > 20*time.Second {
+	limit := 20 * time.Second
+	if raceEnabled {
+		limit = 3 * time.Minute
+	}
+	if time.Since(start) > limit {
 		t.Fatalf("lab run took too long: %v", time.Since(start))
 	}
-	if run == nil || run.Total != 10 || run.Passed != 10 || run.Failed != 0 || run.PassRate != 1 {
+	if run == nil || run.Total != 38 || run.Passed != 38 || run.Failed != 0 || run.PassRate != 1 {
 		t.Fatalf("run summary = %+v", run)
 	}
 	if run.TriggeredBy != "unit-test" || run.StartedAt.IsZero() || run.FinishedAt.Before(run.StartedAt) {
 		t.Fatalf("run metadata = %+v", run)
 	}
-	if len(results) != 10 || created != 0 || updated != 0 {
+	if len(results) != 38 || created != 0 || updated != 0 {
 		t.Fatalf("results=%d created=%d updated=%d", len(results), created, updated)
 	}
 	keys := map[string]bool{}
@@ -95,11 +107,11 @@ func TestRunnerAllTenPassAndPersist(t *testing.T) {
 		}
 		keys[r.TestKey] = true
 	}
-	if len(keys) != 10 {
+	if len(keys) != 38 {
 		t.Fatalf("distinct results = %d", len(keys))
 	}
 	latest, stored, err := st.LatestLabRun(context.Background())
-	if err != nil || latest == nil || latest.ID != run.ID || len(stored) != 10 {
+	if err != nil || latest == nil || latest.ID != run.ID || len(stored) != 38 {
 		t.Fatalf("LatestLabRun = %+v len=%d err=%v", latest, len(stored), err)
 	}
 	// A lab.completed event must be published.
@@ -122,7 +134,7 @@ func TestRunnerAllTenPassAndPersist(t *testing.T) {
 
 	// Second run is independent and still all-pass; pass rate stays 1.
 	run2, results2, created2, _, err := runner.Run(ctx, "unit-test-2")
-	if err != nil || run2.Passed != 10 || len(results2) != 10 || created2 != 0 || run2.ID == run.ID {
+	if err != nil || run2.Passed != 38 || len(results2) != 38 || created2 != 0 || run2.ID == run.ID {
 		t.Fatalf("second run = %+v len=%d created=%d err=%v", run2, len(results2), created2, err)
 	}
 	runs, err := st.ListLabRuns(context.Background(), 10)
@@ -151,7 +163,7 @@ func TestRunnerFailsSafelyWithBrokenPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Run should record failures, not error: %v", err)
 	}
-	if run.Total != 10 || run.Passed != 0 || run.Failed != 10 || run.PassRate != 0 {
+	if run.Total != 38 || run.Passed != 0 || run.Failed != 38 || run.PassRate != 0 {
 		t.Fatalf("broken policy run = %+v", run)
 	}
 	for _, r := range results {
@@ -161,11 +173,11 @@ func TestRunnerFailsSafelyWithBrokenPolicy(t *testing.T) {
 	}
 	// Failed cases create deduplicated findings on the second run.
 	_, _, created2, updated2, err := runner.Run(context.Background(), "bad-policy-2")
-	if err != nil || created2 != 0 || updated2 != 10 {
+	if err != nil || created2 != 0 || updated2 != 38 {
 		t.Fatalf("second broken run created=%d updated=%d err=%v", created2, updated2, err)
 	}
 	findings, err := st.ListFindings(context.Background(), domain.FindingFilter{Limit: 50})
-	if err != nil || len(findings) != 10 {
+	if err != nil || len(findings) != 38 {
 		t.Fatalf("findings = %d, %v", len(findings), err)
 	}
 	for _, f := range findings {

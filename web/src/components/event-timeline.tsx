@@ -1,5 +1,6 @@
 "use client";
 
+import { OriginBadge } from "@/components/provenance-badges";
 import { riskTone } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import type { ExecutionEvent } from "@/lib/types";
@@ -76,6 +77,7 @@ export function EventTimeline({
                       {event.risk}
                     </span>
                   )}
+                  <OriginBadge origin={event.origin} />
                 </span>
                 {!dense && event.summary && <span className="mt-0.5 line-clamp-2 block text-[11px] leading-relaxed text-slate-500">{event.summary}</span>}
                 <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] text-slate-500">

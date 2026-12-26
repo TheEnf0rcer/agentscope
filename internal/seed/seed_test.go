@@ -72,7 +72,7 @@ func TestSeedDemoDataIsIdempotentAndProducesActivity(t *testing.T) {
 	}
 	runner := lab.NewRunner(policyPath, nil, st, hub)
 	deps := seed.Deps{Cfg: cfg, Store: st, Hub: hub, Inventory: inv, Proxy: mgr, Lab: runner, Logger: logger}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	rep, err := seed.Run(ctx, deps)
 	if err != nil {
@@ -81,7 +81,7 @@ func TestSeedDemoDataIsIdempotentAndProducesActivity(t *testing.T) {
 	if rep.Skipped || rep.TrafficSeeded < 15 || rep.FindingsCreated != 2 || rep.FindingsUpdated != 0 || !rep.ApprovalDeferred {
 		t.Fatalf("seed report = %+v", rep)
 	}
-	if rep.LabRun == nil || rep.LabRun.Passed != 10 || rep.LabRun.Total != 10 {
+	if rep.LabRun == nil || rep.LabRun.Passed != 38 || rep.LabRun.Total != 38 {
 		t.Fatalf("seed lab run = %+v", rep.LabRun)
 	}
 	// Give the intentionally deferred approval call time to expire (1s test timeout) before closing the store.

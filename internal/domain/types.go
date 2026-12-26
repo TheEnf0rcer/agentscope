@@ -152,6 +152,31 @@ func ValidMode(m string) bool {
 	return m == ModeObserve || m == ModeEnforce || m == ModeRequireApprove
 }
 
+// Agent authentication modes.
+const (
+	AgentAuthRequired    = "required"
+	AgentAuthDevelopment = "development"
+)
+
+// Agent registry status values.
+const (
+	AgentStatusActive        = "active"
+	AgentStatusDisabled      = "disabled"
+	AgentStatusExpired       = "expired"
+	AgentStatusUnprovisioned = "unprovisioned"
+	AgentStatusUnregistered  = "unregistered"
+)
+
+// Agent credential status values.
+const (
+	CredentialStatusActive       = "active"
+	CredentialStatusNotSet       = "not_configured"
+	CredentialStatusRevoked      = "revoked"
+	CredentialStatusDisabled     = "disabled"
+	CredentialStatusExpired      = "expired"
+	CredentialStatusUnregistered = "none"
+)
+
 // Agent is an observed agent identity.
 type Agent struct {
 	ID           string    `json:"id"`
@@ -159,6 +184,87 @@ type Agent struct {
 	FirstSeen    time.Time `json:"first_seen"`
 	LastSeen     time.Time `json:"last_seen"`
 	SessionCount int       `json:"session_count"`
+}
+
+// AgentCredentialMeta is the safe, non-secret credential metadata exposed by the API.
+// Plaintext credentials and credential verifiers are never returned.
+type AgentCredentialMeta struct {
+	Configured bool       `json:"configured"`
+	Prefix     string     `json:"prefix"`
+	CreatedAt  *time.Time `json:"created_at,omitempty"`
+	LastUsedAt *time.Time `json:"last_used_at,omitempty"`
+	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+}
+
+// RegisteredAgent is a registered agent in the server-side identity registry.
+// Registered=false marks an observed, unregistered agent seen in traffic.
+type RegisteredAgent struct {
+	ID             string              `json:"id"`
+	Name           string              `json:"name"`
+	Description    string              `json:"description"`
+	Enabled        bool                `json:"enabled"`
+	Registered     bool                `json:"registered"`
+	Role           string              `json:"role"`
+	Owner          string              `json:"owner"`
+	Status         string              `json:"status"`
+	AuthStatus     string              `json:"auth_status"`
+	Tags           []string            `json:"tags"`
+	ExpiresAt      *time.Time          `json:"expires_at,omitempty"`
+	RequestQuota   int                 `json:"request_quota"`
+	SessionBudget  int                 `json:"session_budget"`
+	Credential     AgentCredentialMeta `json:"credential"`
+	CreatedAt      *time.Time          `json:"created_at,omitempty"`
+	FirstSeen      time.Time           `json:"first_seen"`
+	LastSeen       *time.Time          `json:"last_seen,omitempty"`
+	SessionCount   int                 `json:"session_count"`
+	CredentialHash string              `json:"-"`
+}
+
+// RefreshStatus computes the registry status and authentication status for display.
+func (a *RegisteredAgent) RefreshStatus(now time.Time) {
+	if a.Tags == nil {
+		a.Tags = []string{}
+	}
+	if !a.Registered {
+		a.Enabled = false
+		a.Status = AgentStatusUnregistered
+		a.AuthStatus = CredentialStatusUnregistered
+		return
+	}
+	expired := a.ExpiresAt != nil && !now.UTC().Before(*a.ExpiresAt)
+	switch {
+	case !a.Enabled:
+		a.Status = AgentStatusDisabled
+		a.AuthStatus = CredentialStatusDisabled
+	case expired:
+		a.Status = AgentStatusExpired
+		a.AuthStatus = CredentialStatusExpired
+	case a.CredentialHash == "":
+		a.Status = AgentStatusUnprovisioned
+		if a.Credential.RevokedAt != nil && !a.Credential.RevokedAt.IsZero() {
+			a.AuthStatus = CredentialStatusRevoked
+		} else {
+			a.AuthStatus = CredentialStatusNotSet
+		}
+	default:
+		a.Status = AgentStatusActive
+		a.AuthStatus = CredentialStatusActive
+	}
+}
+
+// AgentStats are backend-computed counters for an agent detail view.
+type AgentStats struct {
+	TrafficTotal  int `json:"traffic_total"`
+	ToolCalls     int `json:"tool_calls"`
+	BlockedCalls  int `json:"blocked_calls"`
+	FindingsTotal int `json:"findings_total"`
+	OpenFindings  int `json:"open_findings"`
+}
+
+// AgentDetail is the agent detail API response.
+type AgentDetail struct {
+	RegisteredAgent
+	Stats AgentStats `json:"stats"`
 }
 
 // AgentSummary is used by internal queries.
@@ -345,39 +451,72 @@ type Approval struct {
 
 // ApprovalFilter controls approval queries.
 type ApprovalFilter struct {
-	Status string
-	Limit  int
+	Status  string
+	TraceID string
+	AgentID string
+	Limit   int
 }
 
-// Audit action names recorded for operator actions.
+// Audit action names recorded for operator and identity actions.
 const (
-	AuditLogin              = "auth.login"
-	AuditLogout             = "auth.logout"
-	AuditApprovalApproved   = "approval.approved"
-	AuditApprovalRejected   = "approval.rejected"
-	AuditPolicyReloaded     = "policy.reloaded"
-	AuditPolicyReloadFailed = "policy.reload_failed"
+	AuditLogin                    = "auth.login"
+	AuditLogout                   = "auth.logout"
+	AuditLoginFailed              = "auth.login_failed"
+	AuditApprovalApproved         = "approval.approved"
+	AuditApprovalRejected         = "approval.rejected"
+	AuditPolicyReloaded           = "policy.reloaded"
+	AuditPolicyReloadFailed       = "policy.reload_failed"
+	AuditAgentRegistered          = "agent.registered"
+	AuditAgentUpdated             = "agent.updated"
+	AuditAgentRoleChanged         = "agent.role_changed"
+	AuditAgentEnabled             = "agent.enabled"
+	AuditAgentDisabled            = "agent.disabled"
+	AuditAgentCredentialCreated   = "agent.credential_created"
+	AuditAgentCredentialRotated   = "agent.credential_rotated"
+	AuditAgentCredentialRevoked   = "agent.credential_revoked"
+	AuditAgentAuthFailed          = "agent.auth_failed"
+	AuditPermissionSnapshotCreate = "permission.snapshot_created"
 )
 
-// AuditEntry records who did what to an operator-controlled object: approvals,
-// policy reloads, and operator sign-in events.
+// Audit actor source values describe how the actor identity was established.
+const (
+	ActorSourceOperatorToken = "operator_token"
+	ActorSourceOperatorSess  = "operator_session"
+	ActorSourceLocalOperator = "local_operator"
+	ActorSourceAgent         = "agent_credential"
+	ActorSourceUnauth        = "unauthenticated"
+	ActorSourceSystem        = "system"
+	ActorSourceLegacy        = "legacy_unverified"
+)
+
+// AuditEntry records who did what to an operator-controlled or identity object.
+// Actor is kept for backward compatibility and equals ActorName. ActorID is the
+// trusted principal id, and ActorName is the display name. ActorVerified is false for
+// unauthenticated attempts and for historical rows backfilled from the legacy actor
+// column; ActorSource identifies how the identity was established.
 type AuditEntry struct {
-	ID         string          `json:"id"`
-	Timestamp  time.Time       `json:"timestamp"`
-	Actor      string          `json:"actor"`
-	Action     string          `json:"action"`
-	TargetType string          `json:"target_type"`
-	TargetID   string          `json:"target_id"`
-	Summary    string          `json:"summary"`
-	Details    json.RawMessage `json:"details"`
+	ID            string          `json:"id"`
+	Timestamp     time.Time       `json:"timestamp"`
+	Actor         string          `json:"actor"`
+	ActorID       string          `json:"actor_id"`
+	ActorName     string          `json:"actor_name"`
+	ActorVerified bool            `json:"actor_verified"`
+	ActorSource   string          `json:"actor_source"`
+	Action        string          `json:"action"`
+	TargetType    string          `json:"target_type"`
+	TargetID      string          `json:"target_id"`
+	Summary       string          `json:"summary"`
+	Details       json.RawMessage `json:"details"`
 }
 
 // AuditFilter controls audit log queries.
 type AuditFilter struct {
-	Action string
-	Actor  string
-	Limit  int
-	Offset int
+	Action     string
+	Actor      string
+	TargetType string
+	TargetID   string
+	Limit      int
+	Offset     int
 }
 
 // AuthorizationInfo is the policy-derived authorization view for a tool.
@@ -482,7 +621,17 @@ type Inventory struct {
 	GeneratedAt        time.Time           `json:"generated_at"`
 }
 
-// Event is an observable execution event.
+// Event origin values separate proxy-observed facts from agent-reported claims.
+const (
+	EventOriginProxyObserved = "proxy_observed"
+	EventOriginAgentReported = "agent_reported"
+	EventOriginSystem        = "system"
+	EventOriginUnknown       = "unknown"
+)
+
+// Event is an observable execution event. Origin records who reported the event:
+// proxy_observed events are generated by AgentScope, agent_reported events are claims
+// from the calling agent, and unknown covers legacy rows with no recorded origin.
 type Event struct {
 	ID           string          `json:"id"`
 	TraceID      string          `json:"trace_id"`
@@ -500,6 +649,7 @@ type Event struct {
 	DurationMS   int64           `json:"duration_ms"`
 	Status       string          `json:"status"`
 	Risk         string          `json:"risk"`
+	Origin       string          `json:"origin"`
 	Attributes   json.RawMessage `json:"attributes"`
 }
 
@@ -596,6 +746,8 @@ type Finding struct {
 	Confidence       string          `json:"confidence"`
 	Description      string          `json:"description"`
 	Component        string          `json:"component"`
+	AgentID          string          `json:"agent_id"`
+	TraceID          string          `json:"trace_id,omitempty"`
 	Evidence         json.RawMessage `json:"evidence"`
 	ExpectedBehavior string          `json:"expected_behavior"`
 	ObservedBehavior string          `json:"observed_behavior"`
@@ -612,6 +764,8 @@ type FindingFilter struct {
 	Severity string
 	Status   string
 	Category string
+	AgentID  string
+	TraceID  string
 	Q        string
 	Limit    int
 	Offset   int
@@ -702,16 +856,17 @@ type ActivityBucket struct {
 
 // DashboardMetrics is the metrics object in the dashboard response.
 type DashboardMetrics struct {
-	ConnectedAgents      int            `json:"connected_agents"`
-	ConnectedMCPServers  int            `json:"connected_mcp_servers"`
-	RegisteredTools      int            `json:"registered_tools"`
-	ToolInvocations      int            `json:"tool_invocations"`
-	PolicyViolations     int            `json:"policy_violations"`
-	BlockedOperations    int            `json:"blocked_operations"`
-	PendingApprovals     int            `json:"pending_approvals"`
-	SecurityTestPassRate *float64       `json:"security_test_pass_rate"`
-	AvgToolLatencyMS     float64        `json:"avg_tool_latency_ms"`
-	FindingsBySeverity   map[string]int `json:"findings_by_severity"`
+	ConnectedAgents      int                         `json:"connected_agents"`
+	ConnectedMCPServers  int                         `json:"connected_mcp_servers"`
+	RegisteredTools      int                         `json:"registered_tools"`
+	ToolInvocations      int                         `json:"tool_invocations"`
+	PolicyViolations     int                         `json:"policy_violations"`
+	BlockedOperations    int                         `json:"blocked_operations"`
+	PendingApprovals     int                         `json:"pending_approvals"`
+	SecurityTestPassRate *float64                    `json:"security_test_pass_rate"`
+	AvgToolLatencyMS     float64                     `json:"avg_tool_latency_ms"`
+	FindingsBySeverity   map[string]int              `json:"findings_by_severity"`
+	Provenance           *ProvenanceDashboardMetrics `json:"provenance"`
 }
 
 // DashboardResponse is returned by GET /api/v1/dashboard.
@@ -721,6 +876,136 @@ type DashboardResponse struct {
 	RecentTraffic    []TrafficSummary `json:"recent_traffic"`
 	PendingApprovals []Approval       `json:"pending_approvals"`
 	GeneratedAt      time.Time        `json:"generated_at"`
+}
+
+// Permission states (the possible values of a permission matrix cell).
+const (
+	PermissionAllowed          = "allowed"
+	PermissionDenied           = "denied"
+	PermissionApprovalRequired = "approval_required"
+	PermissionConditional      = "conditional"
+	PermissionUnknown          = "unknown"
+)
+
+// Permission decisions (effective decision field on a matrix cell).
+const (
+	PermissionDecisionAllow           = "allow"
+	PermissionDecisionDeny            = "deny"
+	PermissionDecisionRequireApproval = "require_approval"
+	PermissionDecisionUnknown         = "unknown"
+)
+
+// Permission drift change kinds.
+const (
+	DriftNewlyAllowed         = "newly_allowed"
+	DriftNewlyDenied          = "newly_denied"
+	DriftNewlyRequireApproval = "newly_require_approval"
+	DriftApprovalRemoved      = "approval_removed"
+	DriftConditionalChanged   = "conditional_changed"
+	DriftUnknown              = "unknown"
+)
+
+// PermissionCondition describes one runtime condition that can change a cell outcome.
+type PermissionCondition struct {
+	Code          string `json:"code"`
+	Description   string `json:"description"`
+	EffectIfUnmet string `json:"effect_if_unmet"`
+}
+
+// PermissionExplanation is the deterministic policy explanation for one agent and one tool.
+type PermissionExplanation struct {
+	State         string                `json:"state"`
+	Decision      string                `json:"decision"`
+	PolicyEffect  string                `json:"policy_effect"`
+	Rule          string                `json:"rule"`
+	Explanation   string                `json:"explanation"`
+	Conditions    []PermissionCondition `json:"conditions"`
+	Role          string                `json:"role"`
+	PolicyVersion string                `json:"policy_version"`
+	PolicyMode    string                `json:"policy_mode"`
+}
+
+// PermissionTool is a row in the permission matrix.
+type PermissionTool struct {
+	ServerID    string `json:"server_id"`
+	ServerName  string `json:"server_name"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	ReadOnly    bool   `json:"read_only"`
+	OwnerRisk   string `json:"owner_risk"`
+	Destination string `json:"destination"`
+}
+
+// PermissionAgent is a column in the permission matrix.
+type PermissionAgent struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Role    string `json:"role"`
+	Enabled bool   `json:"enabled"`
+	Status  string `json:"status"`
+}
+
+// PermissionCell is one tool x agent permission result.
+type PermissionCell struct {
+	AgentID       string                `json:"agent_id"`
+	AgentName     string                `json:"agent_name"`
+	AgentEnabled  bool                  `json:"agent_enabled"`
+	Role          string                `json:"role"`
+	Tool          string                `json:"tool"`
+	ServerID      string                `json:"server_id"`
+	State         string                `json:"state"`
+	Decision      string                `json:"decision"`
+	PolicyEffect  string                `json:"policy_effect"`
+	Rule          string                `json:"rule"`
+	Explanation   string                `json:"explanation"`
+	Conditions    []PermissionCondition `json:"conditions"`
+	PolicyVersion string                `json:"policy_version"`
+	PolicyMode    string                `json:"policy_mode"`
+}
+
+// PermissionMatrix is the computed matrix for the active policy and registered agents.
+type PermissionMatrix struct {
+	GeneratedAt   time.Time         `json:"generated_at"`
+	PolicyVersion string            `json:"policy_version"`
+	PolicyMode    string            `json:"policy_mode"`
+	Tools         []PermissionTool  `json:"tools"`
+	Agents        []PermissionAgent `json:"agents"`
+	Cells         []PermissionCell  `json:"cells"`
+	Summary       map[string]int    `json:"summary"`
+}
+
+// PermissionChange is one difference between two permission snapshots.
+type PermissionChange struct {
+	Kind             string `json:"kind"`
+	Change           string `json:"change,omitempty"`
+	Tool             string `json:"tool,omitempty"`
+	ServerID         string `json:"server_id,omitempty"`
+	AgentID          string `json:"agent_id,omitempty"`
+	AgentName        string `json:"agent_name,omitempty"`
+	Role             string `json:"role,omitempty"`
+	PreviousState    string `json:"previous_state,omitempty"`
+	NewState         string `json:"new_state,omitempty"`
+	PreviousDecision string `json:"previous_decision,omitempty"`
+	NewDecision      string `json:"new_decision,omitempty"`
+	Rule             string `json:"rule,omitempty"`
+	Explanation      string `json:"explanation"`
+	PolicyVersion    string `json:"policy_version"`
+}
+
+// PermissionSnapshot is a stored version of the computed permission matrix and its drift.
+type PermissionSnapshot struct {
+	ID                    string             `json:"id"`
+	CreatedAt             time.Time          `json:"created_at"`
+	PolicyVersion         string             `json:"policy_version"`
+	PolicyMode            string             `json:"policy_mode"`
+	PreviousPolicyVersion string             `json:"previous_policy_version,omitempty"`
+	Trigger               string             `json:"trigger"`
+	ActorID               string             `json:"actor_id"`
+	ActorName             string             `json:"actor_name"`
+	AgentID               string             `json:"agent_id,omitempty"`
+	Counts                map[string]int     `json:"counts"`
+	Changes               []PermissionChange `json:"changes"`
+	Matrix                json.RawMessage    `json:"-"`
 }
 
 // RawOrNull returns raw JSON or null when empty.

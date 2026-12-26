@@ -39,7 +39,7 @@ func (s *Server) policyResponse() map[string]any {
 }
 
 func (s *Server) handlePolicyReload(w http.ResponseWriter, r *http.Request) {
-	actor := s.actor(r)
+	actor := s.actorIdentity(r)
 	sourcePath := s.eng.Policy().Path()
 	previousHash := s.eng.Policy().Snapshot().Hash
 	if err := s.eng.ReloadPolicy(); err != nil {
@@ -54,6 +54,7 @@ func (s *Server) handlePolicyReload(w http.ResponseWriter, r *http.Request) {
 	s.recordAudit(r.Context(), actor, domain.AuditPolicyReloaded, "policy", sourcePath, "Reloaded policy from "+sourcePath, map[string]any{
 		"source_path": sourcePath, "previous_hash": previousHash, "new_hash": snap.Hash, "mode": snap.Policy.Mode,
 	})
+	s.recordPermissionSnapshot(r, "policy.reloaded", "")
 	writeJSON(w, http.StatusOK, s.policyResponse())
 }
 
@@ -227,6 +228,7 @@ func (s *Server) handleApprovalDecisionRoute(w http.ResponseWriter, r *http.Requ
 	}
 	// The signed-in operator is the reviewer. A caller-supplied decided_by value is ignored.
 	actor := s.actor(r)
+	auditActor := s.actorIdentity(r)
 	req.DecidedBy = actor
 	updated, err := s.gate.Decide(r.Context(), id, req)
 	if errors.Is(err, store.ErrNotFound) {
@@ -249,7 +251,7 @@ func (s *Server) handleApprovalDecisionRoute(w http.ResponseWriter, r *http.Requ
 	if updated.Status == domain.ApprovalApproved {
 		action, verb = domain.AuditApprovalApproved, "Approved"
 	}
-	s.recordAudit(r.Context(), actor, action, "approval", updated.ID, verb+" call "+updated.ToolName, map[string]any{
+	s.recordAudit(r.Context(), auditActor, action, "approval", updated.ID, verb+" call "+updated.ToolName, map[string]any{
 		"approval_id": updated.ID, "decision_id": updated.DecisionID, "traffic_id": updated.TrafficID,
 		"tool_name": updated.ToolName, "server_id": updated.ServerID, "agent_id": updated.AgentID,
 		"session_id": updated.SessionID, "risk": updated.Risk, "decision": updated.Status, "note": updated.Note,
@@ -263,7 +265,7 @@ func parseFindingFilter(r *http.Request) (domain.FindingFilter, error) {
 	q := r.URL.Query()
 	f := domain.FindingFilter{
 		Severity: strings.ToLower(strings.TrimSpace(q.Get("severity"))), Status: strings.ToLower(strings.TrimSpace(q.Get("status"))),
-		Category: strings.TrimSpace(q.Get("category")), Q: strings.TrimSpace(q.Get("q")),
+		Category: strings.TrimSpace(q.Get("category")), AgentID: strings.TrimSpace(q.Get("agent")), TraceID: strings.TrimSpace(q.Get("trace_id")), Q: strings.TrimSpace(q.Get("q")),
 	}
 	if f.Severity != "" && !domain.ValidSeverity(f.Severity) {
 		return f, errors.New("unknown severity filter")
@@ -275,7 +277,7 @@ func parseFindingFilter(r *http.Request) (domain.FindingFilter, error) {
 }
 
 func findingsFiltersMap(f domain.FindingFilter) map[string]any {
-	return map[string]any{"severity": f.Severity, "status": f.Status, "category": f.Category, "q": f.Q}
+	return map[string]any{"severity": f.Severity, "status": f.Status, "category": f.Category, "agent": f.AgentID, "trace_id": f.TraceID, "q": f.Q}
 }
 
 func (s *Server) handleFindingsList(w http.ResponseWriter, r *http.Request) {
@@ -552,12 +554,12 @@ func (s *Server) handleLabRun(w http.ResponseWriter, r *http.Request) {
 			triggeredBy = strings.TrimSpace(req.TriggeredBy)
 		}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 	defer cancel()
 	run, results, created, updated, err := s.lab.Run(ctx, triggeredBy)
 	if err != nil {
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-			apiError(w, http.StatusInternalServerError, "lab_timeout", "The lab run exceeded its 30 second limit")
+			apiError(w, http.StatusInternalServerError, "lab_timeout", "The lab run exceeded its 90 second limit")
 			return
 		}
 		s.log.Error("lab run failed", "error_class", fmt.Sprintf("%T", err))

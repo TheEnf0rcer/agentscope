@@ -182,6 +182,21 @@ function FindingDetail({
         <p className="mt-1.5 text-xs leading-relaxed text-slate-200">{finding.remediation || "No remediation guidance provided."}</p>
       </div>
 
+      {finding.trace_id && (
+        <div className="mt-4 rounded-xl border border-border bg-[#080d14] p-4">
+          <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">Trace reference</div>
+          <div className="mt-1.5 break-all font-mono text-xs text-slate-200">{finding.trace_id}</div>
+          <div className="mt-2.5 flex flex-wrap gap-1.5">
+            <Button variant="outline" size="sm" asChild>
+              <Link href={`/provenance?trace_id=${encodeURIComponent(finding.trace_id)}`}>Open data flow</Link>
+            </Button>
+            <Button variant="outline" size="sm" asChild>
+              <Link href={`/graph?trace=${encodeURIComponent(finding.trace_id)}`}>Open execution graph</Link>
+            </Button>
+          </div>
+        </div>
+      )}
+
       <div className="mt-4">
         <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">Sanitized supporting evidence</div>
         <JsonViewer value={finding.evidence} maxHeight={360} emptyLabel="No supporting evidence stored." />
@@ -202,8 +217,14 @@ function FindingDetail({
 }
 
 export default function FindingsPage() {
-  const { data, error, loading, refreshing, reload, retry, setData } = useLoader((signal) => api.findings({ limit: 200 }, signal), [], { intervalMs: 30000 });
-  useLiveRefresh(reload, ["finding.created", "finding.updated", "lab.completed"], 450);
+  const [agentParam, setAgentParam] = useUrlParam("agent");
+  const [traceParam, setTraceParam] = useUrlParam("trace_id");
+  const { data, error, loading, refreshing, reload, retry, setData } = useLoader(
+    (signal) => api.findings({ agent: agentParam || undefined, trace_id: traceParam || undefined, limit: 200 }, signal),
+    [agentParam, traceParam],
+    { intervalMs: 30000 },
+  );
+  useLiveRefresh(reload, ["finding.created", "finding.updated", "lab.completed", "agent.updated"], 450);
 
   const items = useMemo(() => data?.items ?? [], [data]);
   const total = data?.total ?? items.length;
@@ -283,12 +304,14 @@ export default function FindingsPage() {
     }
   };
 
-  const filtersActive = Boolean(search || severityFilter !== "all" || statusFilter !== "all" || categoryFilter !== "all");
+  const filtersActive = Boolean(search || severityFilter !== "all" || statusFilter !== "all" || categoryFilter !== "all" || agentParam || traceParam);
   const clearFilters = () => {
     setSearch("");
     setSeverityFilter("all");
     setStatusFilter("all");
     setCategoryFilter("all");
+    setAgentParam("");
+    setTraceParam("");
   };
 
   const exportParams = {
@@ -296,6 +319,8 @@ export default function FindingsPage() {
     severity: severityFilter !== "all" ? severityFilter : undefined,
     status: statusFilter !== "all" ? statusFilter : undefined,
     category: categoryFilter !== "all" ? categoryFilter : undefined,
+    agent: agentParam || undefined,
+    trace_id: traceParam || undefined,
   };
 
   const runExport = async (format: "json" | "html") => {
@@ -444,6 +469,37 @@ export default function FindingsPage() {
 
       {exportError && <ErrorBanner message={exportError} title="Export failed" className="mb-4" />}
       {error && <ErrorBanner message={error} title={data ? "Findings refresh failed" : "Could not load findings"} onRetry={retry} className="mb-4" />}
+      {traceParam && (
+        <Notice
+          tone="info"
+          title="Filtered to one trace"
+          className="mb-4"
+          action={
+            <div className="flex flex-wrap gap-1.5">
+              <Button variant="outline" size="sm" asChild>
+                <Link href={`/provenance?trace_id=${encodeURIComponent(traceParam)}`}>Open data flow</Link>
+              </Button>
+              <Button variant="outline" size="sm" onClick={() => setTraceParam("")}>Clear trace filter</Button>
+            </div>
+          }
+        >
+          Showing findings linked to trace <span className="font-mono">{traceParam}</span>.
+        </Notice>
+      )}
+      {agentParam && (
+        <Notice
+          tone="info"
+          title="Filtered to one agent"
+          className="mb-4"
+          action={
+            <Button variant="outline" size="sm" onClick={() => setAgentParam("")}>
+              Clear agent filter
+            </Button>
+          }
+        >
+          Showing findings associated with agent <span className="font-mono">{agentParam}</span>.
+        </Notice>
+      )}
 
       <Card className="mb-4">
         <CardContent className="p-4">

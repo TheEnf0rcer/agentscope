@@ -25,6 +25,22 @@ type Store interface {
 	UpsertSession(context.Context, domain.Session) error
 	ListAgents(context.Context, time.Time) ([]domain.AgentSummary, error)
 
+	// Agent registry and agent credential metadata
+	CreateRegisteredAgent(context.Context, *domain.RegisteredAgent) error
+	UpdateRegisteredAgent(context.Context, *domain.RegisteredAgent) error
+	GetRegisteredAgent(context.Context, string) (*domain.RegisteredAgent, error)
+	GetAgentRecord(context.Context, string) (*domain.RegisteredAgent, error)
+	GetAgentByCredentialHash(context.Context, string) (*domain.RegisteredAgent, error)
+	ListRegisteredAgents(context.Context) ([]domain.RegisteredAgent, error)
+	ListAllAgents(context.Context) ([]domain.RegisteredAgent, error)
+	SetAgentCredential(context.Context, string, string, string, time.Time) error
+	RevokeAgentCredential(context.Context, string, time.Time) error
+	TouchAgentCredential(context.Context, string, time.Time) error
+	TouchAgentSeen(context.Context, string, time.Time) error
+	CountAgentRequestsSince(context.Context, string, time.Time) (int, error)
+	CountAgentSessionToolCalls(context.Context, string, string) (int, error)
+	AgentStats(context.Context, string) (domain.AgentStats, error)
+
 	CreateTraffic(context.Context, *domain.Traffic) error
 	UpdateTraffic(context.Context, *domain.Traffic) error
 	GetTraffic(context.Context, string) (*domain.Traffic, error)
@@ -78,6 +94,29 @@ type Store interface {
 	CreateAuditEntry(context.Context, *domain.AuditEntry) error
 	ListAuditEntries(context.Context, domain.AuditFilter) ([]domain.AuditEntry, error)
 	CountAuditEntries(context.Context, domain.AuditFilter) (int, error)
+
+	// Data flow provenance, classification records, and analysis results
+	ReplaceTraceProvenance(context.Context, string, []domain.ProvenanceNode, []domain.ProvenanceRelationship, []domain.ClassificationRecord, []domain.ProvenanceEvidence, *domain.ProvenanceAnalysis) error
+	GetProvenanceAnalysis(context.Context, string) (*domain.ProvenanceAnalysis, error)
+	ListAnalysesForTraces(context.Context, []string) ([]domain.ProvenanceAnalysis, error)
+	QueryProvenanceNodes(context.Context, domain.ProvenanceFilter) ([]domain.ProvenanceNode, int, error)
+	ListRelationshipsForNodes(context.Context, []string) ([]domain.ProvenanceRelationship, error)
+	ListProvenanceNodesByIDs(context.Context, []string) ([]domain.ProvenanceNode, error)
+	ListRelationshipsForTrace(context.Context, string) ([]domain.ProvenanceRelationship, error)
+	ListProvenanceNodesByTrace(context.Context, string) ([]domain.ProvenanceNode, error)
+	GetProvenanceNode(context.Context, string) (*domain.ProvenanceNode, error)
+	ListClassificationRecordsForNode(context.Context, string) ([]domain.ClassificationRecord, error)
+	ListEvidenceForTrace(context.Context, string) ([]domain.ProvenanceEvidence, error)
+	ListTraceIDsWithoutAnalysis(context.Context, int) ([]string, error)
+	ListIncompleteTraceIDs(context.Context, time.Time, int) ([]string, error)
+	PruneProvenance(context.Context, time.Time) (int64, error)
+	ProvenanceMetrics(context.Context) (*domain.ProvenanceDashboardMetrics, error)
+
+	// Versioned permission matrix snapshots and drift
+	CreatePermissionSnapshot(context.Context, *domain.PermissionSnapshot) error
+	LatestPermissionSnapshot(context.Context) (*domain.PermissionSnapshot, error)
+	GetPermissionSnapshot(context.Context, string) (*domain.PermissionSnapshot, error)
+	ListPermissionSnapshots(context.Context, int) ([]domain.PermissionSnapshot, error)
 
 	DashboardCounts(context.Context, time.Time) (domain.DashboardCounts, error)
 	TrafficSince(context.Context, time.Time) ([]domain.Traffic, error)

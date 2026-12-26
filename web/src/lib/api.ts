@@ -1,4 +1,10 @@
 import type {
+  AgentCreateInput,
+  AgentCredentialResponse,
+  AgentDetailRecord,
+  AgentListResponse,
+  AgentRecord,
+  AgentUpdateInput,
   Approval,
   ApprovalListResponse,
   AuditListResponse,
@@ -13,8 +19,15 @@ import type {
   InventoryResponse,
   LabResponse,
   LabRunResponse,
+  PermissionDriftResponse,
+  PermissionMatrix,
+  PermissionSnapshot,
   PolicyEvaluateResponse,
   PolicyResponse,
+  ProvenanceAnalysisResponse,
+  ProvenanceGraph,
+  ProvenanceNodeDetail,
+  ProvenanceQuery,
   TrafficDetail,
   TrafficListResponse,
   TrafficQuery,
@@ -143,10 +156,46 @@ export const api = {
     return apiFetch<AuthSession>("/api/v1/auth/logout", { method: "POST" });
   },
   audit(
-    params: { action?: string; actor?: string; limit?: number; offset?: number } = {},
+    params: { action?: string; actor?: string; target_type?: string; target_id?: string; limit?: number; offset?: number } = {},
     signal?: AbortSignal,
   ): Promise<AuditListResponse> {
     return apiFetch<AuditListResponse>("/api/v1/audit", { params: params as Record<string, string | number | undefined>, signal });
+  },
+  agents(params: { q?: string; status?: string; role?: string } = {}, signal?: AbortSignal): Promise<AgentListResponse> {
+    return apiFetch<AgentListResponse>("/api/v1/agents", { params, signal });
+  },
+  agent(id: string, signal?: AbortSignal): Promise<AgentDetailRecord> {
+    return apiFetch<AgentDetailRecord>(`/api/v1/agents/${encodeURIComponent(id)}`, { signal });
+  },
+  createAgent(payload: AgentCreateInput): Promise<AgentRecord> {
+    return apiFetch<AgentRecord>("/api/v1/agents", { method: "POST", body: JSON.stringify(payload) });
+  },
+  updateAgent(id: string, payload: AgentUpdateInput): Promise<AgentRecord> {
+    return apiFetch<AgentRecord>(`/api/v1/agents/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) });
+  },
+  setAgentEnabled(id: string, enabled: boolean): Promise<AgentRecord> {
+    return apiFetch<AgentRecord>(`/api/v1/agents/${encodeURIComponent(id)}/${enabled ? "enable" : "disable"}`, { method: "POST" });
+  },
+  issueAgentCredential(id: string): Promise<AgentCredentialResponse> {
+    return apiFetch<AgentCredentialResponse>(`/api/v1/agents/${encodeURIComponent(id)}/credentials`, { method: "POST" });
+  },
+  rotateAgentCredential(id: string): Promise<AgentCredentialResponse> {
+    return apiFetch<AgentCredentialResponse>(`/api/v1/agents/${encodeURIComponent(id)}/credentials/rotate`, { method: "POST" });
+  },
+  revokeAgentCredential(id: string): Promise<{ agent: AgentRecord }> {
+    return apiFetch<{ agent: AgentRecord }>(`/api/v1/agents/${encodeURIComponent(id)}/credentials`, { method: "DELETE" });
+  },
+  agentActivity(id: string, params: { limit?: number; offset?: number } = {}, signal?: AbortSignal): Promise<AuditListResponse> {
+    return apiFetch<AuditListResponse>(`/api/v1/agents/${encodeURIComponent(id)}/activity`, { params, signal });
+  },
+  permissionMatrix(signal?: AbortSignal): Promise<PermissionMatrix> {
+    return apiFetch<PermissionMatrix>("/api/v1/permission-matrix", { signal });
+  },
+  permissionDrift(limit = 20, signal?: AbortSignal): Promise<PermissionDriftResponse> {
+    return apiFetch<PermissionDriftResponse>("/api/v1/permission-drift", { params: { limit }, signal });
+  },
+  permissionSnapshot(id: string, signal?: AbortSignal): Promise<PermissionSnapshot> {
+    return apiFetch<PermissionSnapshot>(`/api/v1/permission-snapshots/${encodeURIComponent(id)}`, { signal });
   },
   dashboard(signal?: AbortSignal): Promise<DashboardData> {
     return apiFetch<DashboardData>("/api/v1/dashboard", { signal });
@@ -199,6 +248,21 @@ export const api = {
   },
   updateFindingStatus(id: string, status: string): Promise<Finding> {
     return apiFetch<Finding>(`/api/v1/findings/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ status }) });
+  },
+  provenanceGraph(params: ProvenanceQuery = {}, signal?: AbortSignal): Promise<ProvenanceGraph> {
+    return apiFetch<ProvenanceGraph>("/api/v1/provenance/graph", {
+      params: { ...params, findings_only: params.findings_only ? "true" : undefined } as Record<string, string | number | undefined>,
+      signal,
+    });
+  },
+  provenanceNode(id: string, signal?: AbortSignal): Promise<ProvenanceNodeDetail> {
+    return apiFetch<ProvenanceNodeDetail>(`/api/v1/provenance/nodes/${encodeURIComponent(id)}`, { signal });
+  },
+  provenanceAnalysis(traceId: string, signal?: AbortSignal): Promise<ProvenanceAnalysisResponse> {
+    return apiFetch<ProvenanceAnalysisResponse>(`/api/v1/provenance/analysis/${encodeURIComponent(traceId)}`, { signal });
+  },
+  reanalyzeProvenance(traceId: string): Promise<ProvenanceAnalysisResponse> {
+    return apiFetch<ProvenanceAnalysisResponse>(`/api/v1/provenance/reanalyze/${encodeURIComponent(traceId)}`, { method: "POST" });
   },
   lab(signal?: AbortSignal): Promise<LabResponse> {
     return apiFetch<LabResponse>("/api/v1/lab", { signal });

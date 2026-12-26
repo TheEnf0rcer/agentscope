@@ -34,7 +34,10 @@ func (m *Manager) InvokeHTTPTool(w http.ResponseWriter, r *http.Request, toolNam
 		writeAPIError(w, http.StatusForbidden, "forbidden_origin", "Origin is not allowed")
 		return
 	}
-	ident := IdentityFromRequest(r)
+	ident, ok := m.authenticateAgent(w, r, true)
+	if !ok {
+		return
+	}
 	setAgentScopeHeaders(w, ident.SessionID, "")
 
 	tool, ok := m.cfg.HTTPToolByName(toolName)
@@ -91,9 +94,10 @@ func (m *Manager) InvokeHTTPTool(w http.ResponseWriter, r *http.Request, toolNam
 	start := time.Now()
 	state, err := m.eng.BeginInvocation(r.Context(), engine.InvocationInput{
 		Transport: "http_api", ServerID: "http-api", ServerName: "HTTP API", Method: tool.Method, ToolName: tool.Name,
-		Role: ident.Role, AgentID: ident.AgentID, SessionID: ident.SessionID, TraceID: ident.TraceID,
+		Role: ident.Role, AgentID: ident.AgentID, AgentName: ident.AgentName, SessionID: ident.SessionID, TraceID: ident.TraceID,
 		ParentSpanID: ident.ParentSpanID, IsToolCall: true, Arguments: trimmed,
 		RequestForCapture: trimmed, RequestHeaders: r.Header, Untrusted: ident.Untrusted,
+		IdentityTrusted: ident.Trusted, AuthMethod: ident.AuthMethod,
 	})
 	if err != nil {
 		if r.Context().Err() != nil {

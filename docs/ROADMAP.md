@@ -71,7 +71,7 @@ Each phase ends with `go test ./...` (plus `npm run typecheck` / `npm run build`
 ## Assumptions and explicit decisions
 
 1. **Single-operator, single-node workbench.** No user accounts, RBAC for the dashboard, or multi-tenant isolation. The dashboard operator is trusted; localhost is the security boundary. Any wider exposure needs a reverse proxy with authentication.
-2. **Roles come from the agent-facing request** (`X-AgentScope-Role`, default `policy.default_role`). The proxy does not authenticate agents; it enforces declared roles for authorized local testing. This is a local policy control, not an identity system.
+2. **Roles come from the server-side agent registry.** In `required` mode (the built-in default, added by the Trusted Agent Identity milestone), agents authenticate with independent credentials and the registry supplies the role. An explicit `development` mode keeps accepting self-declared `X-AgentScope-Role` headers for synthetic local testing only; the shipped demo config uses it with a startup warning. See `docs/IDENTITY.md`.
 3. **Rate limits and budgets are database-backed counts of executed calls.** Under concurrent calls, two requests can pass the limit at the boundary; acceptable for local use and documented.
 4. **Approval waits are synchronous** (bounded by `approval.timeout_seconds`, default 60). A disconnected client cancels its wait; no background replay.
 5. **Untrusted content detection is deterministic**, using the trust header/`_meta` flag and configured text patterns. It is not a semantic taint tracker over model context. The lab fixtures exercise this contract.
@@ -90,3 +90,26 @@ Each phase ends with `go test ./...` (plus `npm run typecheck` / `npm run build`
 - Capturing private model reasoning or prompt/response content from model providers.
 - Multi-user authentication, hosted SaaS billing, distributed tracing storage backends, and multi-node rate limiting.
 - Deprecated HTTP+SSE transport (2024-11-05).
+
+## Data Flow Intelligence and Provenance Tracking (completed in working tree)
+
+The milestone is implemented and verified locally; see `docs/PROVENANCE.md`, `TASKS.md`, and `CHANGELOG.md` for details.
+
+- **Phase 0:** normal and development configs split (`config/agentscope.yaml` requires agent auth; `config/agentscope.dev.yaml` is explicit synthetic dev), `/api/v1/events` authentication in required mode, event origin labels (`proxy_observed` vs `agent_reported`), caller trust labels kept unverified, legacy audit identity marking, inventory-triggered permission snapshots, and pending-approval revalidation.
+- **Phases 1–5:** provenance architecture and docs; deterministic classification package; SQLite provenance tables, indexes, pagination, retention, idempotent replacement; non-blocking coalescing event integration with bounded workers and explicit incomplete analysis; defensive findings for sensitive outbound, untrusted protected operations, unknown classification, missing destination classification, restricted/unapproved destinations, unverified assertions, missing approval evidence, and incomplete traces.
+- **Phases 6–8:** Data Flow explorer with all node types, filters, evidence styles, legend, minimap, expand/collapse and inspector; 8-tab evidence inspector with navigation to execution graph, traffic, agents, permission matrix, findings, and audit; dashboard provenance metrics with unknown coverage semantics.
+- **Phase 9:** lab extended to 38 deterministic cases (28 provenance/classification scenarios).
+- **Phase 10:** Go benchmarks for classification, event enqueue, concurrent ingestion, large trace sync, graph query and database growth; measured Chromium rendering of a 300-node/600-edge synthetic graph; gofmt/vet/tests/race/typecheck/build/Playwright/smoke; visual screenshot review.
+- **Phase 11:** docs, README, TASKS, CHANGELOG, API, database, architecture, security, identity, and roadmap updated.
+- **Phase 12 (pre-commit review):** fixed stale-incomplete signature escalation, tool metadata/redaction signature invalidation, deterministic schema annotations and trust merging, finding scope for read-only operations, agent/session destination ownership, agent-node finding matching, WebSocket invalidations, event retry idempotency, whole-trace retention, URI/field privacy bounds, approval invalidation filtering, and UI selection/expansion/badge/empty-state issues; added focused tests and refreshed docs.
+
+### Next recommended steps
+
+1. **Content-aware correlation without raw storage:** add opt-in hashed content fingerprints (keyed HMAC of normalised values, never raw text) to strengthen correlation across renamed fields while preserving privacy; evaluate false-positive rates in the lab first.
+2. **Cross-trace and cross-session flow views:** allow scoped, explicit linking between traces/sessions of the same authenticated agent with clear correlation labels, plus graph pagination/clustering for traces above the 400-node UI default.
+3. **Graph scale UX:** virtualise or cluster dense multi-trace views, add a trace selector and saved filter views, and allow configurable page limits up to the API maximum.
+4. **Classification rule authoring:** expose a validated rule editor/simulator in the UI with fingerprint-based policy/config versioning, and add regression scenarios for operator rules.
+5. **Evidence lifecycle:** optional provenance retention alignment with findings lifecycle, CSV/JSON export of graph and findings with privacy redaction tests, and an append-only audit export of analysis runs if tamper evidence is needed.
+6. **PostgreSQL parity and scale:** implement the repository interface for PostgreSQL when multi-node is needed, with batched provenance writes and cursor pagination.
+7. **Deeper operational telemetry:** expose queue depth, dropped coalesced traces, analysis duration and incomplete retry counts in health/metrics, with alerts on sustained queue drops.
+8. **Docker and multi-host validation:** execute Docker/Compose and run the full E2E/smoke suite on a machine with a Docker daemon and on another OS/arch to validate the measured performance envelope.

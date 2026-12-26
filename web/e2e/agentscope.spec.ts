@@ -117,9 +117,9 @@ test.describe("AgentScope workbench", () => {
     expect(csvDownload.suggestedFilename()).toMatch(/^agentscope-audit-.*\.csv$/);
     const csvRaw = await fs.readFile(await csvDownload.path(), "utf8");
     const lines = csvRaw.trim().split("\n");
-    expect(lines[0]).toBe("id,timestamp,actor,action,target_type,target_id,summary,details");
+    expect(lines[0]).toBe("id,timestamp,actor,action,target_type,target_id,summary,details,actor_id,actor_name,actor_verified,actor_source");
     expect(lines.length).toBe(report.total + 1);
-    expect(lines.some((line) => line.includes("auth.login") && line.includes(E2E_OPERATOR))).toBe(true);
+    expect(lines.some((line) => line.includes("auth.login") && line.includes(E2E_OPERATOR) && line.includes("true"))).toBe(true);
 
     expect(errors).toEqual([]);
   });
@@ -255,7 +255,7 @@ test.describe("AgentScope workbench", () => {
     expect(errors).toEqual([]);
   });
 
-  test("validation lab runs all ten cases and reports a full pass", async ({ page }) => {
+  test("validation lab runs all 38 cases and reports a full pass", async ({ page }) => {
     const errors = trackPageErrors(page);
     await page.goto("/lab");
     await expect(page.getByRole("heading", { name: "Security regression lab" })).toBeVisible();
@@ -267,8 +267,8 @@ test.describe("AgentScope workbench", () => {
     );
     await page.getByRole("button", { name: /Run tests/ }).click();
     expect((await runResponse).status()).toBe(200);
-    await expect(page.getByText("Validation finished · 10/10 cases passed")).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText("10 of 10 deterministic cases passed")).toBeVisible();
+    await expect(page.getByText("Validation finished · 38/38 cases passed")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("38 of 38 deterministic cases passed")).toBeVisible();
 
     expect(errors).toEqual([]);
   });
@@ -316,8 +316,9 @@ test.describe("AgentScope workbench", () => {
     expect(jsonDownload.suggestedFilename()).toMatch(/^agentscope-findings-.*\.json$/);
     const reportRaw = await fs.readFile(await jsonDownload.path(), "utf8");
     const report = JSON.parse(reportRaw);
-    expect(report.total).toBe(2);
-    expect(report.findings).toHaveLength(2);
+    // The seeded database also contains provenance and lab-run findings.
+    expect(report.total).toBeGreaterThanOrEqual(2);
+    expect(report.findings).toHaveLength(report.total);
     const updated = report.findings.find((finding: { title?: string }) => finding.title === SEEDED_FINDING);
     expect(updated?.status).toBe("triaged");
 

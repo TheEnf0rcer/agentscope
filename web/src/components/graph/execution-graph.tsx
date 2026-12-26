@@ -20,6 +20,7 @@ import {
 import "@xyflow/react/dist/style.css";
 import { ChevronDown, ChevronUp } from "lucide-react";
 import { eventMeta, eventStatusTone } from "@/components/event-meta";
+import { OriginBadge } from "@/components/provenance-badges";
 import { riskTone } from "@/lib/format";
 import type { ExecutionEvent, TraceEdge } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -112,6 +113,7 @@ function EventNode({ data, selected }: NodeProps<EventFlowNode>) {
           {event.risk && (
             <span className={cn("rounded border px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide", riskTone(event.risk))}>{event.risk}</span>
           )}
+          <OriginBadge origin={event.origin} />
           {event.duration_ms > 0 && <span className="ml-auto font-mono text-[9px] text-slate-500">{event.duration_ms} ms</span>}
         </div>
       </div>

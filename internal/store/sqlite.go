@@ -311,7 +311,141 @@ CREATE TABLE IF NOT EXISTS audit_log (
 CREATE INDEX IF NOT EXISTS idx_audit_timestamp ON audit_log(timestamp DESC);
 CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_log(action);
 CREATE INDEX IF NOT EXISTS idx_audit_actor ON audit_log(actor);
+CREATE TABLE IF NOT EXISTS permission_snapshots (
+  id TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL,
+  policy_version TEXT NOT NULL,
+  policy_mode TEXT NOT NULL DEFAULT '',
+  previous_policy_version TEXT NOT NULL DEFAULT '',
+  trigger TEXT NOT NULL DEFAULT '',
+  actor_id TEXT NOT NULL DEFAULT '',
+  actor_name TEXT NOT NULL DEFAULT '',
+  agent_id TEXT NOT NULL DEFAULT '',
+  matrix TEXT NOT NULL DEFAULT '{}',
+  changes TEXT NOT NULL DEFAULT '[]'
+);
+CREATE INDEX IF NOT EXISTS idx_perm_snap_created ON permission_snapshots(created_at DESC);
+CREATE TABLE IF NOT EXISTS provenance_nodes (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL DEFAULT '',
+  trace_id TEXT NOT NULL,
+  session_id TEXT NOT NULL DEFAULT '',
+  event_id TEXT NOT NULL DEFAULT '',
+  node_type TEXT NOT NULL,
+  tool_id TEXT NOT NULL DEFAULT '',
+  source_id TEXT NOT NULL DEFAULT '',
+  destination_id TEXT NOT NULL DEFAULT '',
+  sensitivity TEXT NOT NULL DEFAULT 'unknown',
+  trust TEXT NOT NULL DEFAULT 'unknown',
+  confidence TEXT NOT NULL DEFAULT 'low',
+  timestamp TEXT NOT NULL,
+  metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_prov_nodes_trace ON provenance_nodes(trace_id, timestamp);
+CREATE INDEX IF NOT EXISTS idx_prov_nodes_agent ON provenance_nodes(agent_id, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_prov_nodes_session ON provenance_nodes(session_id, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_prov_nodes_type ON provenance_nodes(node_type);
+CREATE INDEX IF NOT EXISTS idx_prov_nodes_sensitivity ON provenance_nodes(sensitivity);
+CREATE INDEX IF NOT EXISTS idx_prov_nodes_trust ON provenance_nodes(trust);
+CREATE INDEX IF NOT EXISTS idx_prov_nodes_timestamp ON provenance_nodes(timestamp DESC);
+CREATE TABLE IF NOT EXISTS provenance_relationships (
+  id TEXT PRIMARY KEY,
+  trace_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  source_node_id TEXT NOT NULL,
+  destination_node_id TEXT NOT NULL,
+  relationship_type TEXT NOT NULL,
+  evidence_type TEXT NOT NULL,
+  confidence TEXT NOT NULL DEFAULT 'low',
+  explanation TEXT NOT NULL DEFAULT '',
+  timestamp TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prov_rels_trace ON provenance_relationships(trace_id);
+CREATE INDEX IF NOT EXISTS idx_prov_rels_source ON provenance_relationships(source_node_id);
+CREATE INDEX IF NOT EXISTS idx_prov_rels_dest ON provenance_relationships(destination_node_id);
+CREATE TABLE IF NOT EXISTS classification_records (
+  id TEXT PRIMARY KEY,
+  trace_id TEXT NOT NULL,
+  agent_id TEXT NOT NULL DEFAULT '',
+  node_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  value TEXT NOT NULL,
+  confidence TEXT NOT NULL DEFAULT 'low',
+  rule_id TEXT NOT NULL DEFAULT '',
+  rule_version TEXT NOT NULL DEFAULT '',
+  evidence_source TEXT NOT NULL DEFAULT '',
+  timestamp TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_class_records_node ON classification_records(node_id);
+CREATE INDEX IF NOT EXISTS idx_class_records_trace ON classification_records(trace_id, kind, value);
+CREATE TABLE IF NOT EXISTS provenance_evidence (
+  id TEXT PRIMARY KEY,
+  trace_id TEXT NOT NULL,
+  node_id TEXT NOT NULL DEFAULT '',
+  relationship_id TEXT NOT NULL DEFAULT '',
+  ref_type TEXT NOT NULL,
+  ref_id TEXT NOT NULL,
+  explanation TEXT NOT NULL DEFAULT '',
+  timestamp TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prov_evidence_trace ON provenance_evidence(trace_id);
+CREATE INDEX IF NOT EXISTS idx_prov_evidence_node ON provenance_evidence(node_id);
+CREATE INDEX IF NOT EXISTS idx_prov_evidence_rel ON provenance_evidence(relationship_id);
+CREATE TABLE IF NOT EXISTS provenance_analyses (
+  id TEXT PRIMARY KEY,
+  trace_id TEXT NOT NULL UNIQUE,
+  agent_id TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'incomplete',
+  signature TEXT NOT NULL DEFAULT '',
+  incomplete_reasons TEXT NOT NULL DEFAULT '[]',
+  finding_ids TEXT NOT NULL DEFAULT '[]',
+  node_count INTEGER NOT NULL DEFAULT 0,
+  relationship_count INTEGER NOT NULL DEFAULT 0,
+  analyzed_at TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prov_analyses_agent ON provenance_analyses(agent_id, analyzed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_prov_analyses_status ON provenance_analyses(status, analyzed_at);
 `
+
+// columnMigrations add columns to tables created by older releases. Each entry is
+// applied only when PRAGMA table_info shows the column is missing.
+var columnMigrations = []struct{ table, column, ddl string }{
+	{"agents", "description", "TEXT NOT NULL DEFAULT ''"},
+	{"agents", "registered", "INTEGER NOT NULL DEFAULT 0"},
+	{"agents", "enabled", "INTEGER NOT NULL DEFAULT 1"},
+	{"agents", "role", "TEXT NOT NULL DEFAULT ''"},
+	{"agents", "owner", "TEXT NOT NULL DEFAULT ''"},
+	{"agents", "expires_at", "TEXT NOT NULL DEFAULT ''"},
+	{"agents", "request_quota", "INTEGER NOT NULL DEFAULT 0"},
+	{"agents", "session_budget", "INTEGER NOT NULL DEFAULT 0"},
+	{"agents", "tags", "TEXT NOT NULL DEFAULT '[]'"},
+	{"agents", "credential_hash", "TEXT NOT NULL DEFAULT ''"},
+	{"agents", "credential_prefix", "TEXT NOT NULL DEFAULT ''"},
+	{"agents", "credential_created_at", "TEXT NOT NULL DEFAULT ''"},
+	{"agents", "credential_last_used_at", "TEXT NOT NULL DEFAULT ''"},
+	{"agents", "credential_revoked_at", "TEXT NOT NULL DEFAULT ''"},
+	{"agents", "created_at", "TEXT NOT NULL DEFAULT ''"},
+	{"findings", "agent_id", "TEXT NOT NULL DEFAULT ''"},
+	{"findings", "trace_id", "TEXT NOT NULL DEFAULT ''"},
+	{"audit_log", "actor_id", "TEXT NOT NULL DEFAULT ''"},
+	{"audit_log", "actor_name", "TEXT NOT NULL DEFAULT ''"},
+	{"audit_log", "actor_verified", "INTEGER NOT NULL DEFAULT 0"},
+	{"audit_log", "actor_source", "TEXT NOT NULL DEFAULT 'legacy_unverified'"},
+	{"events", "origin", "TEXT NOT NULL DEFAULT 'unknown'"},
+}
+
+var postMigrationSQL = []string{
+	`UPDATE audit_log SET actor_id = actor, actor_name = actor WHERE actor_id = ''`,
+	`UPDATE findings SET agent_id = 'support-copilot' WHERE agent_id = '' AND component = 'demo-agent/support-copilot'`,
+	`CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_credential_hash ON agents(credential_hash) WHERE credential_hash <> ''`,
+	`CREATE INDEX IF NOT EXISTS idx_agents_registered ON agents(registered)`,
+	`CREATE INDEX IF NOT EXISTS idx_audit_target ON audit_log(target_type, target_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_findings_agent ON findings(agent_id)`,
+	`CREATE INDEX IF NOT EXISTS idx_findings_trace ON findings(trace_id)`,
+}
 
 func (s *SQLite) migrate(ctx context.Context) error {
 	for _, stmt := range strings.Split(schemaSQL, ";\n") {
@@ -323,7 +457,46 @@ func (s *SQLite) migrate(ctx context.Context) error {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
+	for _, m := range columnMigrations {
+		exists, err := s.columnExists(ctx, m.table, m.column)
+		if err != nil {
+			return fmt.Errorf("migrate inspect %s.%s: %w", m.table, m.column, err)
+		}
+		if exists {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE `+m.table+` ADD COLUMN `+m.column+` `+m.ddl); err != nil {
+			return fmt.Errorf("migrate add %s.%s: %w", m.table, m.column, err)
+		}
+	}
+	for _, stmt := range postMigrationSQL {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+	}
 	return nil
+}
+
+// columnExists reads PRAGMA table_info and closes the rows before the caller runs
+// another statement on the single SQLite connection.
+func (s *SQLite) columnExists(ctx context.Context, table, column string) (bool, error) {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, ctype string
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func nowOr(t time.Time) time.Time {
@@ -386,7 +559,7 @@ func (s *SQLite) UpsertAgent(ctx context.Context, a domain.Agent) error {
 		INSERT INTO agents (id, name, first_seen, last_seen, session_count)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
-		  name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE agents.name END,
+		  name = CASE WHEN agents.registered = 1 THEN agents.name WHEN excluded.name <> '' THEN excluded.name ELSE agents.name END,
 		  last_seen = CASE WHEN excluded.last_seen > agents.last_seen THEN excluded.last_seen ELSE agents.last_seen END`,
 		a.ID, a.Name, domain.FormatTime(first), domain.FormatTime(last), a.SessionCount)
 	return err
@@ -888,13 +1061,22 @@ func (s *SQLite) ListApprovals(ctx context.Context, f domain.ApprovalFilter) ([]
 	if limit > 500 {
 		limit = 500
 	}
-	var rows *sql.Rows
-	var err error
+	conds := []string{"1=1"}
+	var args []any
 	if f.Status != "" {
-		rows, err = s.db.QueryContext(ctx, `SELECT `+approvalCols+` FROM approvals WHERE status = ? ORDER BY requested_at DESC, id DESC LIMIT ?`, f.Status, limit)
-	} else {
-		rows, err = s.db.QueryContext(ctx, `SELECT `+approvalCols+` FROM approvals ORDER BY requested_at DESC, id DESC LIMIT ?`, limit)
+		conds = append(conds, "status = ?")
+		args = append(args, f.Status)
 	}
+	if f.TraceID != "" {
+		conds = append(conds, "traffic_id IN (SELECT id FROM traffic WHERE trace_id = ?)")
+		args = append(args, f.TraceID)
+	}
+	if f.AgentID != "" {
+		conds = append(conds, "agent_id = ?")
+		args = append(args, f.AgentID)
+	}
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+approvalCols+` FROM approvals WHERE `+strings.Join(conds, " AND ")+` ORDER BY requested_at DESC, id DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -390,6 +390,7 @@ export default function TrafficPage() {
   const [exportError, setExportError] = useState<string | null>(null);
 
   const [trafficParam, setTrafficParam] = useUrlParam("traffic");
+  const [agentParam, setAgentParam] = useUrlParam("agent");
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const query = useMemo(
@@ -398,14 +399,15 @@ export default function TrafficPage() {
       decision: decisionFilter !== "all" ? decisionFilter : undefined,
       risk: riskFilter !== "all" ? riskFilter : undefined,
       method: methodFilter !== "all" ? methodFilter : undefined,
+      agent: agentParam || undefined,
       limit: 200,
     }),
-    [debouncedSearch, decisionFilter, riskFilter, methodFilter],
+    [debouncedSearch, decisionFilter, riskFilter, methodFilter, agentParam],
   );
 
   const { data, error, loading, refreshing, reload, retry } = useLoader(
     (signal) => api.traffic(query, signal),
-    [query.q, query.decision, query.risk, query.method],
+    [query.q, query.decision, query.risk, query.method, query.agent],
     { intervalMs: 30000 },
   );
 
@@ -420,7 +422,7 @@ export default function TrafficPage() {
 
   useEffect(() => {
     setPagination((prev) => ({ ...prev, pageIndex: 0 }));
-  }, [debouncedSearch, decisionFilter, riskFilter, methodFilter]);
+  }, [debouncedSearch, decisionFilter, riskFilter, methodFilter, agentParam]);
 
   const openDetail = (id: string) => {
     setSelectedId(id);
@@ -620,6 +622,7 @@ export default function TrafficPage() {
           decision: query.decision,
           risk: query.risk,
           method: query.method,
+          agent: query.agent,
         },
         `agentscope-traffic-${new Date().toISOString().replace(/[:.]/g, "-")}.json`,
       );
@@ -665,6 +668,20 @@ export default function TrafficPage() {
 
       {exportError && <ErrorBanner message={exportError} title="Export failed" className="mb-4" />}
       {error && <ErrorBanner message={error} title={data ? "Traffic refresh failed" : "Could not load traffic"} onRetry={retry} className="mb-4" />}
+      {agentParam && (
+        <Notice
+          tone="info"
+          title="Filtered to one agent"
+          className="mb-4"
+          action={
+            <Button variant="outline" size="sm" onClick={() => setAgentParam("")}>
+              Clear agent filter
+            </Button>
+          }
+        >
+          Showing traffic captured for agent <span className="font-mono">{agentParam}</span>.
+        </Notice>
+      )}
 
       <Card className="mb-4">
         <CardContent className="p-4">

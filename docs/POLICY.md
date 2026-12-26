@@ -105,7 +105,7 @@ redaction:
 | --- | --- |
 | `version` | Must be `1`. |
 | `mode` | `observe`, `enforce`, or `require_approval`. |
-| `default_role` | Role used when a request has no `X-AgentScope-Role`. |
+| `default_role` | Role used when a request has no role. In `required` agent auth mode the role always comes from the registered agent; in explicit `development` mode the self-declared `X-AgentScope-Role` header takes precedence. |
 | `default_risk` | Minimum risk floor assigned to every tool; default `medium`. |
 | `read_only` | When `true`, only tools marked read-only by the owner or a tool rule are allowed. |
 | `tools.allow` / `tools.deny` | Tool name patterns (`*` wildcard). Deny wins. An empty allow list disables the allowlist check. |

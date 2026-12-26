@@ -26,11 +26,14 @@ build-go: ## Build server and mock MCP binaries
 
 build: web build-go ## Build the embedded UI and both Go binaries
 
-run: build ## Build and start AgentScope with config/agentscope.yaml
+run: build ## Build and start AgentScope with config/agentscope.yaml (required agent auth)
 	./bin/agentscope --config ./config/agentscope.yaml
 
-seed: build ## Rebuild and start with demo seeding forced on
-	./bin/agentscope --config ./config/agentscope.yaml --seed-demo
+run-dev: build ## Build and start the local synthetic demo with config/agentscope.dev.yaml (development agent auth)
+	./bin/agentscope --config ./config/agentscope.dev.yaml
+
+seed: build ## Rebuild and start the demo with config/agentscope.dev.yaml and demo seeding forced on
+	./bin/agentscope --config ./config/agentscope.dev.yaml --seed-demo
 
 test: test-go ## Run all Go tests
 test-go: ## Run all Go tests

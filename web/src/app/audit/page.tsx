@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { Download, FileJson, RefreshCw, ScrollText } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
+import { LegacyActorBadge } from "@/components/provenance-badges";
 import { EmptyState, ErrorBanner, Spinner } from "@/components/states";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -10,6 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { api, downloadExport, errorMessage } from "@/lib/api";
 import { formatTime, formatTimestamp } from "@/lib/format";
 import { useLoader } from "@/lib/hooks";
+import { auditActionMeta } from "@/lib/identity";
 import type { AuditEntry } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useLiveRefresh } from "@/lib/ws";
@@ -22,26 +24,18 @@ const ACTION_FILTERS: Array<{ value: string; label: string }> = [
   { value: "policy.reload_failed", label: "Failed reloads" },
   { value: "auth.login", label: "Sign-ins" },
   { value: "auth.logout", label: "Sign-outs" },
+  { value: "auth.login_failed", label: "Login failures" },
+  { value: "agent.registered", label: "Agent registered" },
+  { value: "agent.updated", label: "Agent updated" },
+  { value: "agent.role_changed", label: "Role changes" },
+  { value: "agent.enabled", label: "Agent enabled" },
+  { value: "agent.disabled", label: "Agent disabled" },
+  { value: "agent.credential_created", label: "Credential issued" },
+  { value: "agent.credential_rotated", label: "Credential rotated" },
+  { value: "agent.credential_revoked", label: "Credential revoked" },
+  { value: "agent.auth_failed", label: "Agent auth failures" },
+  { value: "permission.snapshot_created", label: "Permission snapshots" },
 ];
-
-function actionMeta(action: string): { label: string; tone: string } {
-  switch (action) {
-    case "approval.approved":
-      return { label: "Approval approved", tone: "border-emerald-500/25 bg-emerald-500/10 text-emerald-200" };
-    case "approval.rejected":
-      return { label: "Approval rejected", tone: "border-red-500/25 bg-red-500/10 text-red-200" };
-    case "policy.reloaded":
-      return { label: "Policy reloaded", tone: "border-cyan-500/25 bg-cyan-500/10 text-cyan-200" };
-    case "policy.reload_failed":
-      return { label: "Policy reload failed", tone: "border-orange-500/25 bg-orange-500/10 text-orange-200" };
-    case "auth.login":
-      return { label: "Operator signed in", tone: "border-slate-500/25 bg-slate-500/10 text-slate-200" };
-    case "auth.logout":
-      return { label: "Operator signed out", tone: "border-slate-500/25 bg-slate-500/10 text-slate-200" };
-    default:
-      return { label: action, tone: "border-border bg-secondary text-slate-200" };
-  }
-}
 
 function detailLine(entry: AuditEntry): string {
   const d = entry.details;
@@ -52,6 +46,14 @@ function detailLine(entry: AuditEntry): string {
   if (typeof d.new_hash === "string" && d.new_hash) parts.push(`new hash: ${d.new_hash.slice(0, 12)}…`);
   if (typeof d.previous_hash === "string" && d.previous_hash) parts.push(`previous hash: ${d.previous_hash.slice(0, 12)}…`);
   if (typeof d.mode === "string" && d.mode) parts.push(`mode: ${d.mode}`);
+  if (typeof d.previous_role === "string" && typeof d.new_role === "string") parts.push(`role: ${d.previous_role} → ${d.new_role}`);
+  if (typeof d.role === "string" && d.role) parts.push(`role: ${d.role}`);
+  if (Array.isArray(d.fields) && d.fields.length > 0) parts.push(`fields: ${d.fields.join(", ")}`);
+  if (typeof d.credential_prefix === "string" && d.credential_prefix) parts.push(`prefix: ${d.credential_prefix}…`);
+  if (typeof d.reason === "string" && d.reason) parts.push(`reason: ${d.reason}`);
+  if (typeof d.remote === "string" && d.remote) parts.push(`remote: ${d.remote}`);
+  if (typeof d.changes_total === "number") parts.push(`changes: ${d.changes_total}`);
+  if (typeof d.trigger === "string" && d.trigger) parts.push(`trigger: ${d.trigger}`);
   return parts.join(" · ");
 }
 
@@ -64,7 +66,7 @@ export default function AuditPage() {
     [action],
     { intervalMs: 30000 },
   );
-  useLiveRefresh(reload, ["audit.created", "approval.updated", "policy.updated"], 400);
+  useLiveRefresh(reload, ["audit.created", "approval.updated", "policy.updated", "agent.updated", "permission.updated"], 400);
   const items = data?.items ?? [];
 
   const runExport = async (format: "json" | "csv") => {
@@ -90,7 +92,7 @@ export default function AuditPage() {
         kicker="Accountability"
         icon={ScrollText}
         title="Audit log"
-        description="Who approved or rejected calls, who changed the policy, and who signed in. Entries are stored by the local backend."
+        description="Who approved or rejected calls, who changed the policy, and who signed in. Entries are stored by the local backend. Backfilled historical rows are marked legacy and unverified."
         actions={
           <>
             <Button variant="outline" size="sm" onClick={reload} disabled={refreshing || loading} aria-label="Refresh audit log">
@@ -167,13 +169,23 @@ export default function AuditPage() {
                 </TableHeader>
                 <TableBody>
                   {items.map((entry) => {
-                    const meta = actionMeta(entry.action);
+                    const meta = auditActionMeta(entry.action);
+                    const actorName = entry.actor_name || entry.actor;
                     return (
-                      <TableRow key={entry.id} aria-label={`Audit entry ${entry.action} by ${entry.actor}`}>
+                      <TableRow key={entry.id} aria-label={`Audit entry ${entry.action} by ${actorName}`}>
                         <TableCell className="whitespace-nowrap font-mono text-xs text-slate-400" title={formatTimestamp(entry.timestamp)}>
                           {formatTime(entry.timestamp)}
                         </TableCell>
-                        <TableCell className="font-medium text-slate-200">{entry.actor}</TableCell>
+                        <TableCell>
+                          <div className="font-medium text-slate-200">{actorName}</div>
+                          {entry.actor_id && entry.actor_id !== actorName && (
+                            <div className="font-mono text-[10px] text-slate-500">id: {entry.actor_id}</div>
+                          )}
+                          <LegacyActorBadge verified={entry.actor_verified} source={entry.actor_source} className="mt-1" />
+                          {entry.actor_source && entry.actor_source !== "legacy_unverified" && (
+                            <div className="mt-0.5 text-[10px] text-slate-600">source: {entry.actor_source}</div>
+                          )}
+                        </TableCell>
                         <TableCell>
                           <span className={cn("inline-flex whitespace-nowrap rounded-md border px-2 py-0.5 text-[11px] font-medium", meta.tone)}>
                             {meta.label}

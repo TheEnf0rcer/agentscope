@@ -23,6 +23,7 @@ import (
 	"github.com/TheEnf0rcer/agentscope/internal/engine"
 	"github.com/TheEnf0rcer/agentscope/internal/events"
 	"github.com/TheEnf0rcer/agentscope/internal/inventory"
+	"github.com/TheEnf0rcer/agentscope/internal/registry"
 	"github.com/TheEnf0rcer/agentscope/internal/store"
 )
 
@@ -38,6 +39,7 @@ type Manager struct {
 	hub    *events.Hub
 	log    *slog.Logger
 	client *http.Client
+	agents *registry.Service
 
 	mu     sync.Mutex
 	stdio  map[string]*stdioProcess
@@ -92,6 +94,9 @@ func NewManager(cfg *config.Config, labURL string, st store.Store, eng *engine.E
 
 // SetInventory wires the inventory service after construction to avoid an init cycle.
 func (m *Manager) SetInventory(inv *inventory.Service) { m.inv = inv }
+
+// SetRegistry wires the agent registry used for required-mode agent authentication.
+func (m *Manager) SetRegistry(svc *registry.Service) { m.agents = svc }
 
 // Close stops every stdio child and closes idle HTTP connections.
 func (m *Manager) Close() {
@@ -245,7 +250,9 @@ func (m *Manager) buildUpstreamHeaders(incoming http.Header, srv config.ServerCo
 	out := http.Header{}
 	for k, vals := range incoming {
 		lk := strings.ToLower(k)
-		if hopByHopHeaders[lk] || strings.HasPrefix(lk, "x-agentscope-") || lk == "origin" || lk == "referer" || strings.HasPrefix(lk, "sec-") {
+		// Authorization is never forwarded from the caller. AgentScope consumes it for
+		// agent authentication; upstream credentials come only from configured headers.
+		if hopByHopHeaders[lk] || strings.HasPrefix(lk, "x-agentscope-") || lk == "authorization" || lk == "origin" || lk == "referer" || strings.HasPrefix(lk, "sec-") {
 			continue
 		}
 		for _, v := range vals {

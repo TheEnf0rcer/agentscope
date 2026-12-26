@@ -5,14 +5,21 @@ import { useRouter } from "next/navigation";
 import { useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   Ban,
   Bug,
   Check,
+  CircleCheckBig,
   Clock3,
+  Eye,
+  FileText,
   FlaskConical,
+  Gauge,
   Inbox,
+  Layers,
   LayoutDashboard,
+  Network,
   RefreshCw,
   Server,
   ShieldAlert,
@@ -213,6 +220,8 @@ export default function DashboardPage() {
   const hasActivity = activityData.some((p) => p.tool_invocations > 0 || p.blocked_operations > 0 || p.avg_latency_ms > 0);
   const metrics = data?.metrics;
   const pending = data?.pending_approvals ?? [];
+  const prov = metrics?.provenance;
+  const coverageText = (value: number | null | undefined) => (value === null || value === undefined ? "Unknown" : formatPercent(value));
 
   return (
     <div>
@@ -281,6 +290,66 @@ export default function DashboardPage() {
                 </span>
               }
             />
+          </section>
+
+          <section aria-label="Data flow provenance" className="space-y-3">
+            <div className="flex flex-wrap items-end justify-between gap-2">
+              <div>
+                <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+                  <Network className="size-4 text-cyan-300" />
+                  Data flow provenance
+                </h2>
+                <p className="mt-1 text-xs text-slate-500">
+                  Backend-derived data flow metrics. Coverage is shown as unknown when no denominator exists; nothing is estimated.
+                  {prov?.last_analysis_at ? ` Last analysis ${formatRelative(prov.last_analysis_at)}.` : " No provenance analysis recorded yet."}
+                </p>
+              </div>
+              <Button variant="outline" size="sm" asChild>
+                <Link href="/provenance">
+                  <Network />
+                  Open Data Flow
+                </Link>
+              </Button>
+            </div>
+            {prov ? (
+              <div className="grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6" data-testid="provenance-metrics">
+                <MetricCard label="Classified operations" value={formatNumber(prov.classified_operations)} icon={FileText} tone="cyan" hint="Observed tool and memory operations with a sensitivity result" />
+                <MetricCard label="Unclassified operations" value={formatNumber(prov.unclassified_operations)} icon={Layers} tone={prov.unclassified_operations > 0 ? "amber" : "slate"} hint="Operations with sensitivity unknown" />
+                <MetricCard label="Sensitive observations" value={formatNumber(prov.sensitive_observations)} icon={ShieldAlert} tone="orange" hint="Confidential, restricted or credential nodes" />
+                <MetricCard label="Untrusted observations" value={formatNumber(prov.untrusted_observations)} icon={Eye} tone="red" hint="Nodes classified untrusted or mixed trust" />
+                <MetricCard label="Blocked sensitive operations" value={formatNumber(prov.blocked_sensitive_operations)} icon={Ban} tone="orange" hint="Stopped before execution; blocking does not imply data loss" />
+                <MetricCard label="Pending sensitive operations" value={formatNumber(prov.pending_sensitive_operations)} icon={Clock3} tone="amber" hint="Proposed or waiting for a reviewer decision" />
+                <MetricCard label="Approved sensitive operations" value={formatNumber(prov.approved_sensitive_operations)} icon={UserCheck} tone="cyan" hint="Approval granted; completion is counted separately" />
+                <MetricCard label="Completed sensitive operations" value={formatNumber(prov.completed_sensitive_operations)} icon={CircleCheckBig} tone="violet" hint="Executed operations associated with sensitive data" />
+                <MetricCard label="Incomplete traces" value={formatNumber(prov.incomplete_traces)} icon={AlertTriangle} tone={prov.incomplete_traces > 0 ? "amber" : "slate"} hint="Analysis lacking required evidence; conclusions are limited" />
+                <MetricCard
+                  label="Classification coverage"
+                  value={coverageText(prov.classification_coverage)}
+                  icon={Gauge}
+                  tone={prov.classification_coverage === null || prov.classification_coverage === undefined ? "slate" : "cyan"}
+                  hint={
+                    prov.classification_coverage === null || prov.classification_coverage === undefined
+                      ? "Unknown — no observed operations yet"
+                      : `${prov.classified_operations} of ${prov.classified_operations + prov.unclassified_operations} operations classified`
+                  }
+                />
+                <MetricCard
+                  label="Provenance coverage"
+                  value={coverageText(prov.provenance_coverage)}
+                  icon={Network}
+                  tone={prov.provenance_coverage === null || prov.provenance_coverage === undefined ? "slate" : "emerald"}
+                  hint={
+                    prov.provenance_coverage === null || prov.provenance_coverage === undefined
+                      ? "Unknown — no traces observed yet"
+                      : `${prov.analyzed_traces} of ${prov.total_traces} observed traces analysed`
+                  }
+                />
+              </div>
+            ) : (
+              <Notice tone="info" title="Data flow metrics are unknown">
+                The backend did not return provenance metrics for this response. Counts are not estimated.
+              </Notice>
+            )}
           </section>
 
           <section className="grid gap-4 xl:grid-cols-3" aria-label="Charts">

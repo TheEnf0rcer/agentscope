@@ -4,12 +4,15 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   Activity,
+  Bot,
   Boxes,
   Bug,
   FlaskConical,
   LayoutDashboard,
+  LayoutGrid,
   LockKeyhole,
   LogOut,
+  Network,
   ScrollText,
   ShieldCheck,
   UserRound,
@@ -42,6 +45,14 @@ const NAV_GROUPS: NavGroup[] = [
       { href: "/traffic", label: "Traffic", icon: Activity },
       { href: "/inventory", label: "Inventory", icon: Boxes },
       { href: "/graph", label: "Execution Graph", icon: Workflow },
+      { href: "/provenance", label: "Data Flow", icon: Network },
+    ],
+  },
+  {
+    label: "Agents",
+    items: [
+      { href: "/agents", label: "Agent overview", icon: Bot },
+      { href: "/agents/matrix", label: "Permission matrix", icon: LayoutGrid },
     ],
   },
   {
@@ -63,6 +74,8 @@ function normalizePath(pathname: string | null): string {
 
 function isActive(pathname: string, href: string): boolean {
   if (href === "/") return pathname === "/";
+  // The agent overview owns /agents and /agents/detail; the matrix page is separate.
+  if (href === "/agents") return pathname === "/agents" || pathname.startsWith("/agents/detail");
   return pathname === href || pathname.startsWith(`${href}/`);
 }
 

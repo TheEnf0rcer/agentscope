@@ -25,4 +25,4 @@ exec env \
   AGENTSCOPE_DEMO_SEED=true \
   AGENTSCOPE_DEMO_RUN_LAB=true \
   AGENTSCOPE_LOG_LEVEL=warn \
-  ./bin/agentscope --config ./config/agentscope.yaml
+  ./bin/agentscope --config ./config/agentscope.dev.yaml

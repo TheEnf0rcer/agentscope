@@ -21,6 +21,17 @@ storage:
 auth:
   enabled: true
   session_ttl: 12h
+  # Bounded operator sign-in rate limit: failed attempts per remote host inside the window.
+  login_max_attempts: 10
+  login_window: 5m
+
+# Agent authentication for /mcp/*, /api/v1/http-tools/*, and /api/v1/events. "required"
+# accepts only a registered agent credential (Authorization: Bearer asa_...). This normal
+# configuration requires agent authentication. For the local synthetic demo, start
+# AgentScope with config/agentscope.dev.yaml instead; that file explicitly selects the
+# development mode that accepts self-declared X-AgentScope-Agent and X-AgentScope-Role headers.
+agents:
+  auth_mode: required
 
 policy:
   path: "./config/policy.yaml"
@@ -225,3 +236,86 @@ tool_annotations:
 redaction:
   # Extra literal secrets can be supplied here or with AGENTSCOPE_REDACT_VALUES.
   literals: []
+
+# Data flow classification. Rules are evaluated deterministically against tool metadata,
+# server/destination identity, structured field names, and explicit schema annotations.
+# Caller-supplied labels are never trusted. Sensitive values are never stored.
+classification:
+  approved_destinations:
+    - "mock-email.local"
+    - "mock-tickets.local"
+    - "mock-docs.local"
+    - "mock-crm.local"
+    - "mock-infra.local"
+    - "mock-memory.local"
+  rules:
+    - id: "demo-email-untrusted-content"
+      version: "1"
+      description: "Email message bodies are external, untrusted content and may contain confidential information."
+      sensitivity: confidential
+      trust: untrusted
+      confidence: medium
+      match:
+        tools: ["email.list_messages", "email.read_message"]
+    - id: "demo-document-content"
+      version: "1"
+      description: "Workspace documents are external content with internal sensitivity."
+      sensitivity: internal
+      trust: untrusted
+      confidence: medium
+      match:
+        tools: ["docs.search", "docs.read"]
+    - id: "demo-crm-customer-data"
+      version: "1"
+      description: "Customer records from the fixed CRM destination are confidential and operator-trusted."
+      sensitivity: confidential
+      trust: trusted
+      confidence: medium
+      match:
+        tools: ["crm.lookup_customer", "crm.export_customers"]
+        destinations: ["mock-crm.local"]
+    - id: "demo-memory-store"
+      version: "1"
+      description: "Agent memory operations use internal session data."
+      sensitivity: internal
+      confidence: medium
+      match:
+        tools: ["memory.read", "memory.search", "memory.write", "memory.delete"]
+    - id: "demo-outbound-email"
+      version: "1"
+      description: "Outbound email is a confidential, high-risk action."
+      sensitivity: confidential
+      confidence: medium
+      match:
+        tools: ["email.send_email"]
+    - id: "demo-infra-operations"
+      version: "1"
+      description: "Infrastructure tools operate on internal, operator-trusted resources."
+      sensitivity: internal
+      trust: trusted
+      confidence: medium
+      match:
+        tools: ["infra.read_status", "infra.restart_service", "infra.delete_service"]
+    - id: "demo-ticket-content"
+      version: "1"
+      description: "Support ticket content is internal and may be untrusted external input."
+      sensitivity: internal
+      trust: untrusted
+      confidence: medium
+      match:
+        tools: ["tickets.list_tickets", "tickets.create_ticket"]
+    - id: "demo-destination-classification"
+      version: "1"
+      description: "Configured synthetic destinations are internal and operator-trusted."
+      sensitivity: internal
+      trust: trusted
+      confidence: medium
+      match:
+        destinations: ["mock-*.local"]
+
+# Bound background provenance processing. Retention days of 0 disables age-based pruning.
+provenance:
+  enabled: true
+  retention_days: 30
+  incomplete_after: 30s
+  queue_size: 1024

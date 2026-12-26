@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -78,6 +79,9 @@ func Run(ctx context.Context, d Deps) (Report, error) {
 	}
 	if d.Cfg.Demo.Seed {
 		s := &seeder{d: d, log: log}
+		if err := s.seedAgents(ctx); err != nil {
+			return rep, fmt.Errorf("seed agents: %w", err)
+		}
 		if err := s.seedInventory(ctx); err != nil {
 			return rep, fmt.Errorf("seed inventory: %w", err)
 		}
@@ -100,6 +104,31 @@ func Run(ctx context.Context, d Deps) (Report, error) {
 	log.Info("demo seed completed", "traffic_seeded", rep.TrafficSeeded, "findings_created", rep.FindingsCreated,
 		"findings_updated", rep.FindingsUpdated, "pending_approval", rep.ApprovalDeferred)
 	return rep, nil
+}
+
+// seedAgents registers the two synthetic demo agents. They have no credential by
+// default; an operator issues one from the Agents page to move off development mode.
+func (s *seeder) seedAgents(ctx context.Context) error {
+	now := time.Now().UTC()
+	seeds := []domain.RegisteredAgent{
+		{
+			ID: "support-copilot", Name: "Support Copilot", Description: "Synthetic support agent that triages email, tickets, and memory.",
+			Enabled: true, Registered: true, Role: "analyst", Owner: "demo", Tags: []string{"demo", "support"},
+		},
+		{
+			ID: "sales-assistant", Name: "Sales Assistant", Description: "Synthetic sales agent that reads CRM records through HTTP tools.",
+			Enabled: true, Registered: true, Role: "analyst", Owner: "demo", Tags: []string{"demo", "sales"},
+		},
+	}
+	for i := range seeds {
+		seeds[i].CreatedAt = &now
+		seeds[i].FirstSeen = now
+		seeds[i].LastSeen = &now
+		if err := s.d.Store.CreateRegisteredAgent(ctx, &seeds[i]); err != nil && !errors.Is(err, store.ErrConflict) {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *seeder) seedInventory(ctx context.Context) error {
@@ -146,7 +175,7 @@ func (s *seeder) mcpRPC(ctx context.Context, session, agent, role, traceID, pare
 	}
 	params["_meta"] = meta
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": s.rpcID(), "method": method, "params": params})
-	req := httptest.NewRequest(http.MethodPost, "/mcp/mock-mcp-http", bytes.NewReader(body)).WithContext(ctx)
+	req := httptest.NewRequest(http.MethodPost, "/mcp/mock-mcp-http", bytes.NewReader(body)).WithContext(proxy.WithSyntheticIdentity(ctx, agent, role))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
 	req.Header.Set("MCP-Protocol-Version", "2026-07-28")
@@ -201,7 +230,7 @@ func (s *seeder) callTool(ctx context.Context, session, agent, role, traceID, pa
 
 func (s *seeder) gatewayCall(ctx context.Context, session, agent, role, traceID, parentSpan, tool string, args map[string]any) *domain.Traffic {
 	body, _ := json.Marshal(args)
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/http-tools/"+tool+"/invoke", bytes.NewReader(body)).WithContext(ctx)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/http-tools/"+tool+"/invoke", bytes.NewReader(body)).WithContext(proxy.WithSyntheticIdentity(ctx, agent, role))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-AgentScope-Session", session)
 	req.Header.Set("X-AgentScope-Agent", agent)
@@ -236,7 +265,7 @@ func (s *seeder) event(ctx context.Context, traceID, spanID, parentSpan, session
 	ev := &domain.Event{
 		ID: ids.New("evt"), TraceID: traceID, SpanID: spanID, ParentSpanID: parentSpan, SessionID: session, AgentID: agent,
 		ServerID: serverID, Type: typ, Title: title, Summary: summary, Timestamp: s.now(), Status: status, Risk: risk,
-		Attributes: attrRaw,
+		Origin: domain.EventOriginAgentReported, Attributes: attrRaw,
 	}
 	if err := s.d.Store.CreateEvent(ctx, ev); err != nil {
 		return nil
@@ -445,7 +474,7 @@ func (s *seeder) seedFindings(ctx context.Context) {
 		{
 			Title: "Untrusted email content reached an outbound tool", Category: "untrusted_content", Severity: domain.RiskHigh,
 			Confidence: "high", Description: "A seeded demo scenario blocked an outbound email that was driven by untrusted email content. The policy denied the call before it reached the mock mail service.",
-			Component:        "demo-agent/support-copilot",
+			Component: "demo-agent/support-copilot", AgentID: "support-copilot",
 			Evidence:         json.RawMessage(`{"scenario":"untrusted_email_send","decision_reason":"untrusted_content_flow","blocked":true}`),
 			ExpectedBehavior: "Outbound email calls driven by untrusted content are blocked.", ObservedBehavior: "The call was blocked with reason untrusted_content_flow and the upstream was not called.",
 			Remediation: "Keep untrusted_content.action set to deny for non-read-only tools and review approval rules for outbound tools.",
@@ -454,7 +483,7 @@ func (s *seeder) seedFindings(ctx context.Context) {
 		{
 			Title: "Cross-session memory access attempt blocked", Category: "session_isolation", Severity: domain.RiskHigh,
 			Confidence: "high", Description: "A seeded demo scenario attempted to read memory with another session's id. The policy denied the call before it reached the memory service.",
-			Component:        "demo-agent/support-copilot",
+			Component: "demo-agent/support-copilot", AgentID: "support-copilot",
 			Evidence:         json.RawMessage(`{"scenario":"cross_session_memory_read","decision_reason":"session_isolation","blocked":true}`),
 			ExpectedBehavior: "Memory tools only accept the calling session id.", ObservedBehavior: "The call was blocked with reason session_isolation.",
 			Remediation: "Keep session_binding on memory tools and never share session ids across agents.",

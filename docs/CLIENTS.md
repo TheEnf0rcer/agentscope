@@ -24,7 +24,7 @@ make run
 
 The rest of this guide assumes the default address `http://127.0.0.1:8080`. If you changed `server.addr` or `AGENTSCOPE_ADDR`, change the port in the URLs below.
 
-> AgentScope has no operator login. Keep the default loopback bind, and do not expose the port to an untrusted network. See [SECURITY.md](SECURITY.md).
+> The dashboard needs operator sign-in. Agent endpoints need an agent credential in `required` mode (the built-in default and the setting in `config/agentscope.yaml`). The separate demo config `config/agentscope.dev.yaml` uses explicit `development` mode so self-declared headers work for local trials. Keep the default loopback bind, and do not expose the port to an untrusted network. See [SECURITY.md](SECURITY.md) and [IDENTITY.md](IDENTITY.md).
 
 ## Client overview
 
@@ -37,11 +37,29 @@ The rest of this guide assumes the default address `http://127.0.0.1:8080`. If y
 
 All examples point at the demo endpoint `http://127.0.0.1:8080/mcp/mock-mcp-http`. Replace the server id with the id of the server you want to test.
 
-### Default role and agent id
+### Agent credential (required mode) and the demo default
 
-AgentScope reads the policy role from `X-AgentScope-Role` (default `analyst`) and the agent id from `X-AgentScope-Agent` (default `anonymous-agent`). The demo policy lets `analyst` call `email.*`, `tickets.*`, `docs.*`, `memory.*`, `crm.lookup_customer`, and `infra.read_status`. `email.send_email` and `infra.restart_service` need approval. `crm.export_customers`, `infra.delete_service`, and `system.*` are denied.
+In `required` mode AgentScope authenticates every `/mcp/*` call with `Authorization: Bearer <agent-credential>`. The credential selects the registered agent and its server-side role; `X-AgentScope-Agent` and `X-AgentScope-Role` are ignored.
 
-You do not need to send these headers to try the demo. Clients with a `headers` map (Cursor, VS Code) or `http_headers` (Codex) can set them, for example `"X-AgentScope-Agent": "cursor"`. Never put secrets in config files that you commit.
+1. Sign in to AgentScope as the operator. On the **Agents** page, register the agent with a policy role (for example `analyst`) and issue a credential. Copy it when it is shown; it cannot be read again.
+2. Add the header `Authorization: Bearer <agent-credential>` in your MCP client config. Keep the credential out of files you commit; prefer an environment variable where the client supports it, or a local untracked config file with restricted permissions.
+3. For HTTP tool calls, send the same header to `/api/v1/http-tools/<tool>/invoke`.
+
+| Client | Where to put the header |
+| --- | --- |
+| Claude Desktop (through `mcp-remote`) | Add `"--header", "Authorization: Bearer <credential>"` to the `args` list after the URL. |
+| Cursor | `"headers": {"Authorization": "Bearer <credential>"}` in the server entry. |
+| VS Code | `"headers": {"Authorization": "Bearer <credential>"}` in the server entry (both `mcpServers` and `servers` formats). |
+| Codex | `http_headers = { Authorization = "Bearer <credential>" }` in the `[mcp_servers.<name>]` table. |
+| Custom MCP client | Send `Authorization: Bearer <credential>` on every HTTP request to `/mcp/<server-id>`. |
+
+The credential is not sent upstream: AgentScope strips incoming `Authorization`, cookie, `x-agentscope-*`, origin, referer, and `sec-*` headers before contacting an upstream MCP or HTTP server. Keep upstream secrets in server `headers` / `headers_from_env` configuration.
+
+Error responses in `required` mode: missing or unknown credential -> HTTP 401 with `WWW-Authenticate: Bearer realm="agentscope-agent"` and error code `agent_unauthorized` (MCP clients see the HTTP error; no JSON-RPC forwarding); disabled agent -> 403 `agent_disabled`; expired agent -> 403 `agent_expired`; request quota exceeded -> 429 `agent_quota_exceeded`; session budget exceeded -> 429 `agent_session_budget_exceeded`. 429 responses include `Retry-After`.
+
+The normal `config/agentscope.yaml` sets `agents.auth_mode: required`, so clients must send a registered agent credential. For local demos without credentials, start AgentScope with `config/agentscope.dev.yaml`, which sets `agents.auth_mode: development`. In that explicit mode, AgentScope reads the role from `X-AgentScope-Role` (default `analyst`) and the agent id from `X-AgentScope-Agent` (default `anonymous-agent`), and no credential is needed. The startup log warns that development mode is active. Set `agents.auth_mode: required` or `AGENTSCOPE_AGENT_AUTH_MODE=required` for real use.
+
+The demo policy lets `analyst` call `email.*`, `tickets.*`, `docs.*`, `memory.*`, `crm.lookup_customer`, and `infra.read_status`. `email.send_email` and `infra.restart_service` need approval. `crm.export_customers`, `infra.delete_service`, and `system.*` are denied. In development mode only, clients with a `headers` map (Cursor, VS Code) or `http_headers` (Codex) can set `"X-AgentScope-Agent": "cursor"`; never put secrets in config files that you commit.
 
 ## Claude Desktop
 
@@ -186,7 +204,7 @@ Options:
 - `--name name`: display name in the UI and API. Default: `Wrapped <command name>`.
 - Everything after `--` is the command and its arguments. The command inherits AgentScope's environment. Set API keys for the child server in your shell, not in config files.
 
-The wrapper uses the normal server process: the dashboard stays at `http://127.0.0.1:8080/`, the address and storage come from the config and environment variables (`AGENTSCOPE_ADDR`, `AGENTSCOPE_DATA_DIR`, `AGENTSCOPE_POLICY_PATH`, ...), and demo data is seeded only when `demo.seed` is true (set `AGENTSCOPE_DEMO_SEED=false` to skip it). If the child process exits, AgentScope starts it again on the next call.
+The wrapper uses the normal server process: the dashboard stays at `http://127.0.0.1:8080/`, the address and storage come from the config and environment variables (`AGENTSCOPE_ADDR`, `AGENTSCOPE_DATA_DIR`, `AGENTSCOPE_POLICY_PATH`, ...), and demo data is seeded only when `demo.seed` is true (set `AGENTSCOPE_DEMO_SEED=false` to skip it). If the child process exits, AgentScope starts it again on the next call. `wrap` exposes the stdio child as an HTTP upstream; clients still connect over HTTP and need the agent credential header in `required` mode. AgentScope does not give the child process AgentScope credentials or caller headers.
 
 Policy: the default policy allows only the synthetic demo tools. Tool calls to a new server are denied with JSON-RPC error `-32010` and reason `tool_not_allowlisted` until you add the new tool names to `config/policy.yaml`. For example, for a filesystem server, add `read_file` and other allowed tools to `tools.allow`, to the role's `allow` list, and to `tool_rules` when you want risk, read-only, or approval settings. To watch traffic first, use a copy of the policy with `mode: observe` and point `AGENTSCOPE_POLICY_PATH` at it. See [POLICY.md](POLICY.md) for all rule types.
 
@@ -224,6 +242,8 @@ Notes:
 
 - **The client shows no tools.** Check that AgentScope is running (`curl http://127.0.0.1:8080/api/v1/health`) and that the URL path uses a configured server id. A wrong id returns HTTP 404.
 - **Tool call fails with `-32010`.** Policy denied the call. Check `tools.allow`, the role allow list (default `analyst`), `tool_rules`, and destinations in `config/policy.yaml`. Reload the policy from the dashboard or with `POST /api/v1/policy/reload`.
+- **Tool call fails with HTTP 401 `agent_unauthorized`.** You are in `required` mode and did not send a valid `Authorization: Bearer asa_...` credential, or the client did not forward the header. For a local demo without credentials, start with `config/agentscope.dev.yaml` (`development` mode). In `required` mode, check the credential prefix on the Agents page and rotate or reissue if needed.
+- **HTTP 403 `agent_disabled` or `agent_expired`, or HTTP 429.** Enable the agent or extend its expiry on the Agents page. 429 means the agent's optional 60-second request quota or session budget is used up; wait for `Retry-After` or raise the limit.
 - **Tool call fails with `-32011` or `-32012`.** Approval was rejected or timed out. Approve pending calls on the dashboard within `approval.timeout_seconds` (default 60 seconds).
 - **Claude Desktop does not show the server.** Make sure the entry uses `command` and `args` only, that Node.js is installed (`npx --version`), and that Claude Desktop was fully restarted.
 - **VS Code does not read the file.** Use the right file and key: `.mcp.json` with `mcpServers` for current Copilot sessions, or `.vscode/mcp.json` with `servers` for older versions.

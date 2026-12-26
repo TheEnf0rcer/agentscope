@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/TheEnf0rcer/agentscope/internal/classification"
 )
 
 // Duration is a YAML/env friendly time.Duration ("10s", "1m").
@@ -54,6 +56,7 @@ type Config struct {
 	Logging         LoggingConfig             `yaml:"logging"`
 	Storage         StorageConfig             `yaml:"storage"`
 	Auth            AuthConfig                `yaml:"auth"`
+	Agents          AgentsConfig              `yaml:"agents"`
 	Policy          PolicyConfig              `yaml:"policy"`
 	Capture         CaptureConfig             `yaml:"capture"`
 	Lab             LabConfig                 `yaml:"lab"`
@@ -63,6 +66,8 @@ type Config struct {
 	ToolAnnotations map[string]ToolAnnotation `yaml:"tool_annotations"`
 	Upstream        UpstreamConfig            `yaml:"upstream"`
 	Redaction       RedactionConfig           `yaml:"redaction"`
+	Classification  classification.Config     `yaml:"classification"`
+	Provenance      ProvenanceConfig          `yaml:"provenance"`
 	ConfigPath      string                    `yaml:"-"`
 }
 
@@ -89,11 +94,21 @@ type StorageConfig struct {
 // AuthConfig controls local operator sign-in. Token values are never read from YAML:
 // set AGENTSCOPE_OPERATOR_TOKEN or use token_file.
 type AuthConfig struct {
-	Enabled    bool     `yaml:"enabled"`
-	TokenFile  string   `yaml:"token_file"`
-	SessionTTL Duration `yaml:"session_ttl"`
+	Enabled          bool     `yaml:"enabled"`
+	TokenFile        string   `yaml:"token_file"`
+	SessionTTL       Duration `yaml:"session_ttl"`
+	LoginMaxAttempts int      `yaml:"login_max_attempts"`
+	LoginWindow      Duration `yaml:"login_window"`
 	// Token is resolved at startup from AGENTSCOPE_OPERATOR_TOKEN or the token file.
 	Token string `yaml:"-"`
+}
+
+// AgentsConfig controls agent-facing authentication. "required" needs a
+// registered agent bearer credential on /mcp/* and /api/v1/http-tools/*.
+// "development" accepts self-declared identity headers for local synthetic use only.
+// It must be set explicitly and the server logs a warning.
+type AgentsConfig struct {
+	AuthMode string `yaml:"auth_mode"`
 }
 
 // PolicyConfig points to the YAML policy.
@@ -172,6 +187,14 @@ type RedactionConfig struct {
 	Literals []string `yaml:"literals"`
 }
 
+// ProvenanceConfig bounds background provenance processing and retention.
+type ProvenanceConfig struct {
+	Enabled         bool     `yaml:"enabled"`
+	RetentionDays   int      `yaml:"retention_days"`
+	IncompleteAfter Duration `yaml:"incomplete_after"`
+	QueueSize       int      `yaml:"queue_size"`
+}
+
 // Default returns the built-in defaults.
 func Default() *Config {
 	return &Config{
@@ -183,14 +206,16 @@ func Default() *Config {
 			IdleTimeout:       Duration(120 * time.Second),
 			ShutdownTimeout:   Duration(15 * time.Second),
 		},
-		Logging:  LoggingConfig{Level: "info"},
-		Storage:  StorageConfig{Driver: "sqlite", DSN: "./data/agentscope.db"},
-		Auth:     AuthConfig{Enabled: true, SessionTTL: Duration(12 * time.Hour)},
-		Policy:   PolicyConfig{Path: "./config/policy.yaml"},
-		Capture:  CaptureConfig{Enabled: true, MaxBodyBytes: 1 << 20, RetentionDays: 7, MaxRows: 5000},
-		Lab:      LabConfig{Enabled: true, Addr: "127.0.0.1:9090"},
-		Demo:     DemoConfig{Seed: false, RunLabOnSeed: true},
-		Upstream: UpstreamConfig{Timeout: Duration(30 * time.Second)},
+		Logging:    LoggingConfig{Level: "info"},
+		Storage:    StorageConfig{Driver: "sqlite", DSN: "./data/agentscope.db"},
+		Auth:       AuthConfig{Enabled: true, SessionTTL: Duration(12 * time.Hour), LoginMaxAttempts: 10, LoginWindow: Duration(5 * time.Minute)},
+		Agents:     AgentsConfig{AuthMode: "required"},
+		Policy:     PolicyConfig{Path: "./config/policy.yaml"},
+		Capture:    CaptureConfig{Enabled: true, MaxBodyBytes: 1 << 20, RetentionDays: 7, MaxRows: 5000},
+		Lab:        LabConfig{Enabled: true, Addr: "127.0.0.1:9090"},
+		Demo:       DemoConfig{Seed: false, RunLabOnSeed: true},
+		Upstream:   UpstreamConfig{Timeout: Duration(30 * time.Second)},
+		Provenance: ProvenanceConfig{Enabled: true, RetentionDays: 30, IncompleteAfter: Duration(30 * time.Second), QueueSize: 1024},
 	}
 }
 
@@ -256,6 +281,19 @@ func applyEnv(cfg *Config) {
 	if v := os.Getenv("AGENTSCOPE_OPERATOR_TOKEN"); v != "" {
 		cfg.Auth.Token = strings.TrimSpace(v)
 	}
+	if v := os.Getenv("AGENTSCOPE_AGENT_AUTH_MODE"); v != "" {
+		cfg.Agents.AuthMode = strings.ToLower(strings.TrimSpace(v))
+	}
+	if v := os.Getenv("AGENTSCOPE_AUTH_LOGIN_MAX_ATTEMPTS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Auth.LoginMaxAttempts = n
+		}
+	}
+	if v := os.Getenv("AGENTSCOPE_AUTH_LOGIN_WINDOW"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Auth.LoginWindow = Duration(d)
+		}
+	}
 	if v := os.Getenv("AGENTSCOPE_POLICY_PATH"); v != "" {
 		cfg.Policy.Path = v
 	}
@@ -294,6 +332,26 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("AGENTSCOPE_REDACT_VALUES"); v != "" {
 		cfg.Redaction.Literals = append(cfg.Redaction.Literals, splitCSV(v)...)
+	}
+	if v, ok := os.LookupEnv("AGENTSCOPE_PROVENANCE_ENABLED"); ok {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Provenance.Enabled = b
+		}
+	}
+	if v := os.Getenv("AGENTSCOPE_PROVENANCE_RETENTION_DAYS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Provenance.RetentionDays = n
+		}
+	}
+	if v := os.Getenv("AGENTSCOPE_PROVENANCE_INCOMPLETE_AFTER"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Provenance.IncompleteAfter = Duration(d)
+		}
+	}
+	if v := os.Getenv("AGENTSCOPE_PROVENANCE_QUEUE_SIZE"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			cfg.Provenance.QueueSize = n
+		}
 	}
 }
 
@@ -358,6 +416,15 @@ func (c *Config) Validate() error {
 	if c.Auth.Token != "" && len(c.Auth.Token) < 8 {
 		add("auth token must be at least 8 characters")
 	}
+	if c.Auth.LoginMaxAttempts < 0 {
+		add("auth.login_max_attempts must be >= 0")
+	}
+	if c.Auth.LoginMaxAttempts > 0 && c.Auth.LoginWindow.Std() <= 0 {
+		add("auth.login_window must be > 0 when auth.login_max_attempts > 0")
+	}
+	if c.Agents.AuthMode != "required" && c.Agents.AuthMode != "development" {
+		add("agents.auth_mode must be required or development")
+	}
 	if c.Capture.MaxBodyBytes <= 0 || c.Capture.MaxBodyBytes > 16<<20 {
 		add("capture.max_body_bytes must be between 1 and 16777216")
 	}
@@ -369,6 +436,18 @@ func (c *Config) Validate() error {
 	}
 	if c.Upstream.Timeout.Std() <= 0 {
 		add("upstream.timeout must be > 0")
+	}
+	if err := classification.Validate(c.Classification); err != nil {
+		add("%v", err)
+	}
+	if c.Provenance.RetentionDays < 0 {
+		add("provenance.retention_days must be >= 0")
+	}
+	if c.Provenance.IncompleteAfter.Std() <= 0 {
+		add("provenance.incomplete_after must be > 0")
+	}
+	if c.Provenance.QueueSize < 16 || c.Provenance.QueueSize > 65536 {
+		add("provenance.queue_size must be between 16 and 65536")
 	}
 	labURL := "http://" + c.Lab.Addr
 	if _, _, err := net.SplitHostPort(c.Lab.Addr); err != nil {

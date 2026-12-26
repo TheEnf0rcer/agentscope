@@ -25,7 +25,10 @@ func (m *Manager) ServeMCP(w http.ResponseWriter, r *http.Request, serverID stri
 		writeJSON(w, http.StatusForbidden, []byte(`{"error":{"code":"forbidden_origin","message":"Origin is not allowed"}}`))
 		return
 	}
-	ident := IdentityFromRequest(r)
+	ident, ok := m.authenticateAgent(w, r, r.Method == http.MethodPost)
+	if !ok {
+		return
+	}
 	setAgentScopeHeaders(w, ident.SessionID, "")
 
 	switch r.Method {
@@ -44,9 +47,10 @@ func (m *Manager) ServeMCP(w http.ResponseWriter, r *http.Request, serverID stri
 		preview, _ := json.Marshal(map[string]string{"method": r.Method, "path": "/mcp/" + serverID})
 		state, err := m.eng.BeginInvocation(r.Context(), engine.InvocationInput{
 			Transport: srv.Transport, ServerID: srv.ID, ServerName: srv.Name, Method: r.Method,
-			Role: ident.Role, AgentID: ident.AgentID, SessionID: ident.SessionID, TraceID: ident.TraceID,
+			Role: ident.Role, AgentID: ident.AgentID, AgentName: ident.AgentName, SessionID: ident.SessionID, TraceID: ident.TraceID,
 			ParentSpanID: ident.ParentSpanID, ProtocolVersion: strings.TrimSpace(r.Header.Get("MCP-Protocol-Version")),
 			IsToolCall: false, RequestForCapture: preview, RequestHeaders: r.Header,
+			IdentityTrusted: ident.Trusted, AuthMethod: ident.AuthMethod,
 		})
 		if err != nil {
 			m.log.Error("legacy proxy request failed", "server_id", serverID, "method", r.Method, "error_class", fmtErrClass(err))
@@ -114,10 +118,11 @@ func (m *Manager) ServeMCP(w http.ResponseWriter, r *http.Request, serverID stri
 	start := time.Now()
 	state, err := m.eng.BeginInvocation(r.Context(), engine.InvocationInput{
 		Transport: srv.Transport, ServerID: srv.ID, ServerName: srv.Name, Method: req.Method, ToolName: req.ToolName,
-		Role: ident.Role, AgentID: ident.AgentID, SessionID: ident.SessionID, TraceID: ident.TraceID,
+		Role: ident.Role, AgentID: ident.AgentID, AgentName: ident.AgentName, SessionID: ident.SessionID, TraceID: ident.TraceID,
 		ParentSpanID: ident.ParentSpanID, JSONRPCID: req.IDString, JSONRPCIDRaw: idRaw,
 		ProtocolVersion: protocolVersionFor(r, req), IsToolCall: isToolCall, Arguments: req.Arguments,
 		RequestForCapture: req.Raw, RequestHeaders: r.Header, Untrusted: ident.Untrusted || req.Untrusted,
+		IdentityTrusted: ident.Trusted, AuthMethod: ident.AuthMethod,
 	})
 	if err != nil {
 		if r.Context().Err() != nil {

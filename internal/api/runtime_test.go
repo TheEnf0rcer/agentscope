@@ -20,14 +20,18 @@ import (
 
 	"github.com/TheEnf0rcer/agentscope/internal/approval"
 	"github.com/TheEnf0rcer/agentscope/internal/auth"
+	"github.com/TheEnf0rcer/agentscope/internal/classification"
 	"github.com/TheEnf0rcer/agentscope/internal/config"
 	"github.com/TheEnf0rcer/agentscope/internal/domain"
 	"github.com/TheEnf0rcer/agentscope/internal/engine"
 	"github.com/TheEnf0rcer/agentscope/internal/events"
 	"github.com/TheEnf0rcer/agentscope/internal/inventory"
 	"github.com/TheEnf0rcer/agentscope/internal/lab"
+	"github.com/TheEnf0rcer/agentscope/internal/permission"
 	"github.com/TheEnf0rcer/agentscope/internal/policy"
+	"github.com/TheEnf0rcer/agentscope/internal/provenance"
 	"github.com/TheEnf0rcer/agentscope/internal/proxy"
+	"github.com/TheEnf0rcer/agentscope/internal/registry"
 	"github.com/TheEnf0rcer/agentscope/internal/store"
 	"github.com/TheEnf0rcer/agentscope/internal/synth"
 	"github.com/TheEnf0rcer/agentscope/internal/tracing"
@@ -234,6 +238,10 @@ type testApp struct {
 	up         *fakeMCP
 	client     *http.Client
 	policyPath string
+	reg        *registry.Service
+	perm       *permission.Service
+	inv        *inventory.Service
+	prov       *provenance.Service
 }
 
 func newTestApp(t *testing.T) *testApp {
@@ -256,7 +264,7 @@ func newTestAppWith(t *testing.T, mutate func(cfg *config.Config)) *testApp {
 		t.Fatalf("write policy fixture: %v", err)
 	}
 
-	cfg, err := config.Load("../../config/agentscope.yaml")
+	cfg, err := config.Load("../../config/agentscope.dev.yaml")
 	if err != nil {
 		t.Fatalf("load config fixture: %v", err)
 	}
@@ -269,6 +277,9 @@ func newTestAppWith(t *testing.T, mutate func(cfg *config.Config)) *testApp {
 	cfg.Storage.DSN = ":memory:"
 	cfg.Demo.Seed = false
 	cfg.Lab.Enabled = false
+	// Provenance defaults off in the shared test fixture so unrelated exact-count tests stay
+	// stable; provenance tests enable it explicitly through mutate.
+	cfg.Provenance.Enabled = false
 	cfg.Policy.Path = policyPath
 	cfg.Auth.Enabled = true
 	cfg.Auth.Token = testOperatorToken
@@ -305,12 +316,19 @@ func newTestAppWith(t *testing.T, mutate func(cfg *config.Config)) *testApp {
 	gate := approval.NewGate(st, hub)
 	eng := engine.New(st, pol, cfg, hub, gate)
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	reg := registry.NewService(st, pol, hub, logger, nil)
+	eng.SetRegistry(reg)
+	perm := permission.NewService(st, pol, hub, logger, nil)
 	mgr := proxy.NewManager(cfg, labSrv.URL, st, eng, hub, logger)
+	mgr.SetRegistry(reg)
 	inv := inventory.New(st, pol, cfg, labSrv.URL, mgr.HealthFor)
 	mgr.SetInventory(inv)
 	if err := inv.EnsureHTTPTools(context.Background()); err != nil {
 		t.Fatalf("EnsureHTTPTools: %v", err)
 	}
+	inv.SetOnToolsChange(func(ctx context.Context) {
+		_, _ = perm.RecordSnapshot(ctx, "inventory.changed", "system", "system", "")
+	})
 	// Register the MCP tools used by the tests on both servers.
 	toolDefs := []struct {
 		name, risk, dest string
@@ -337,17 +355,30 @@ func newTestAppWith(t *testing.T, mutate func(cfg *config.Config)) *testApp {
 			}
 		}
 	}
+	clf, err := classification.New(cfg.Classification)
+	if err != nil {
+		t.Fatalf("classification engine: %v", err)
+	}
+	prov := provenance.New(st, clf, provenance.Options{
+		Enabled: cfg.Provenance.Enabled, QueueSize: 128, IncompleteAfter: cfg.Provenance.IncompleteAfter.Std(),
+		RetentionDays:   cfg.Provenance.RetentionDays,
+		RedactionFields: func() []string { return pol.Redactor().SensitiveFields() },
+		ScrubText:       func(s string) string { return pol.Redactor().String(s) },
+		Hub:             hub,
+	})
+	eng.SetEventHook(prov.NotifyEvent)
 	runner := lab.NewRunner(policyPath, nil, st, hub)
-	handler := New(Deps{Cfg: cfg, Store: st, Hub: hub, Engine: eng, Gate: gate, Inventory: inv, Proxy: mgr, Lab: runner, Logger: logger}).Handler()
+	handler := New(Deps{Cfg: cfg, Store: st, Hub: hub, Engine: eng, Gate: gate, Inventory: inv, Proxy: mgr, Lab: runner, Registry: reg, Permission: perm, Provenance: prov, Logger: logger}).Handler()
 	appSrv := httptest.NewServer(handler)
 	t.Cleanup(func() {
 		appSrv.Close()
+		prov.Close()
 		mgr.Close()
 		_ = st.Close()
 	})
 	return &testApp{
 		url: appSrv.URL, app: appSrv, st: st, hub: hub, gate: gate, eng: eng, cfg: cfg, up: up,
-		client: &http.Client{Timeout: 10 * time.Second}, policyPath: policyPath,
+		client: &http.Client{Timeout: 2 * time.Minute}, policyPath: policyPath, reg: reg, perm: perm, inv: inv, prov: prov,
 	}
 }
 
@@ -635,8 +666,8 @@ func TestHTTPProxyStreamingPolicyAndValidation(t *testing.T) {
 	if !strings.Contains(string(tr.ResponseJSON), "[REDACTED]") {
 		t.Fatalf("stored SSE capture not redacted: %s", tr.ResponseJSON)
 	}
-	// Upstream must receive both Accept types; incoming auth headers pass through to the
-	// upstream but are redacted from storage, logs, and exports.
+	// Upstream must receive both Accept types. The caller Authorization header is consumed
+	// by AgentScope and never forwarded; upstream credentials come only from server config.
 	a.up.mu.Lock()
 	accepts := append([]string(nil), a.up.accepts...)
 	auth := a.up.authHeader
@@ -644,8 +675,8 @@ func TestHTTPProxyStreamingPolicyAndValidation(t *testing.T) {
 	if len(accepts) == 0 || !strings.Contains(strings.ToLower(accepts[len(accepts)-1]), "application/json") || !strings.Contains(strings.ToLower(accepts[len(accepts)-1]), "text/event-stream") {
 		t.Fatalf("upstream Accept = %#v", accepts)
 	}
-	if auth != "Bearer supersecrettoken12345" {
-		t.Fatalf("upstream Authorization pass-through = %q", auth)
+	if auth != "" {
+		t.Fatalf("upstream received caller Authorization = %q, want empty", auth)
 	}
 
 	// API traffic detail/exports expose only sanitized data.
@@ -1289,11 +1320,11 @@ func TestRESTEventsTracesFindingsLabAndWebSocket(t *testing.T) {
 		t.Fatalf("lab run status=%d body=%s", labRun.Status, labRun.Body)
 	}
 	run := lm["run"].(map[string]any)
-	if run["total"].(float64) != 10 || run["passed"].(float64) != 10 || run["failed"].(float64) != 0 || run["pass_rate"].(float64) != 1 || run["triggered_by"] != "tester" {
+	if run["total"].(float64) != 38 || run["passed"].(float64) != 38 || run["failed"].(float64) != 0 || run["pass_rate"].(float64) != 1 || run["triggered_by"] != "tester" {
 		t.Fatalf("lab run = %v", run)
 	}
 	results := lm["results"].([]any)
-	if len(results) != 10 {
+	if len(results) != 38 {
 		t.Fatalf("lab results = %d", len(results))
 	}
 	for _, r := range results {
@@ -1303,7 +1334,7 @@ func TestRESTEventsTracesFindingsLabAndWebSocket(t *testing.T) {
 	}
 	labGet := a.do(t, http.MethodGet, "/api/v1/lab", nil, nil)
 	lg := decodeJSON(t, labGet.Body)
-	if labGet.Status != 200 || len(lg["catalog"].([]any)) != 10 || lg["latest_run"] == nil {
+	if labGet.Status != 200 || len(lg["catalog"].([]any)) != 38 || lg["latest_run"] == nil {
 		t.Fatalf("lab get = %d %s", labGet.Status, labGet.Body)
 	}
 	// Dashboard pass rate reflects the run.
@@ -1802,7 +1833,7 @@ func readAuditCSV(t *testing.T, body []byte) [][]string {
 	return records
 }
 
-var auditCSVHeader = []string{"id", "timestamp", "actor", "action", "target_type", "target_id", "summary", "details"}
+var auditCSVHeader = []string{"id", "timestamp", "actor", "action", "target_type", "target_id", "summary", "details", "actor_id", "actor_name", "actor_verified", "actor_source"}
 
 func TestAuditExportJSONAndCSV(t *testing.T) {
 	a := newTestApp(t)

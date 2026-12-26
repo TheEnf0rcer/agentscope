@@ -48,6 +48,7 @@ export interface DashboardMetrics {
   security_test_pass_rate: number | null;
   avg_tool_latency_ms: number;
   findings_by_severity: Record<Severity, number>;
+  provenance?: ProvenanceDashboardMetrics | null;
 }
 
 export interface DashboardData {
@@ -123,6 +124,7 @@ export interface ExecutionEvent {
   duration_ms: number;
   status: string;
   risk?: Risk | "";
+  origin?: string;
   attributes?: Record<string, unknown> | null;
 }
 
@@ -441,6 +443,8 @@ export interface Finding {
   confidence: string;
   description: string;
   component: string;
+  agent_id?: string;
+  trace_id?: string;
   evidence?: unknown;
   expected_behavior: string;
   observed_behavior: string;
@@ -463,6 +467,8 @@ export interface FindingQuery {
   severity?: string;
   status?: string;
   category?: string;
+  agent?: string;
+  trace_id?: string;
   q?: string;
   limit?: number;
   offset?: number;
@@ -534,6 +540,10 @@ export interface AuditEntry {
   id: string;
   timestamp: string;
   actor: string;
+  actor_id?: string;
+  actor_name?: string;
+  actor_verified?: boolean;
+  actor_source?: string;
   action: string;
   target_type: string;
   target_id: string;
@@ -546,6 +556,326 @@ export interface AuditListResponse {
   total: number;
   limit: number;
   offset: number;
+}
+
+// ---------- Agent registry and trusted identity ----------
+
+export interface AgentCredentialMeta {
+  configured: boolean;
+  prefix: string;
+  created_at?: string | null;
+  last_used_at?: string | null;
+  revoked_at?: string | null;
+}
+
+export interface AgentRecord {
+  id: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  registered: boolean;
+  role: string;
+  owner: string;
+  status: "active" | "disabled" | "expired" | "unprovisioned" | "unregistered" | string;
+  auth_status: string;
+  tags: string[];
+  expires_at?: string | null;
+  request_quota: number;
+  session_budget: number;
+  credential: AgentCredentialMeta;
+  created_at?: string | null;
+  first_seen?: string | null;
+  last_seen?: string | null;
+  session_count?: number;
+}
+
+export interface AgentStats {
+  traffic_total: number;
+  tool_calls: number;
+  blocked_calls: number;
+  findings_total: number;
+  open_findings: number;
+}
+
+export interface AgentDetailRecord extends AgentRecord {
+  stats: AgentStats;
+}
+
+export interface AgentListResponse {
+  items: AgentRecord[];
+  total: number;
+  roles: string[];
+}
+
+export interface AgentCredentialResponse {
+  agent: AgentRecord;
+  credential: string;
+  notice: string;
+}
+
+export interface AgentCreateInput {
+  name: string;
+  description?: string;
+  role: string;
+  owner?: string;
+  tags?: string[];
+  expires_at?: string;
+  request_quota?: number;
+  session_budget?: number;
+}
+
+export interface AgentUpdateInput {
+  name?: string;
+  description?: string;
+  role?: string;
+  owner?: string;
+  tags?: string[];
+  expires_at?: string;
+  request_quota?: number;
+  session_budget?: number;
+}
+
+// ---------- Permission matrix and drift ----------
+
+export type PermissionState = "allowed" | "denied" | "approval_required" | "conditional" | "unknown";
+
+export interface PermissionCondition {
+  code: string;
+  description: string;
+  effect_if_unmet: string;
+}
+
+export interface PermissionTool {
+  server_id: string;
+  server_name?: string;
+  name: string;
+  description?: string;
+  read_only?: boolean;
+  owner_risk?: string;
+  destination?: string;
+}
+
+export interface PermissionAgent {
+  id: string;
+  name: string;
+  role: string;
+  enabled: boolean;
+  status: string;
+}
+
+export interface PermissionCell {
+  agent_id: string;
+  agent_name: string;
+  agent_enabled: boolean;
+  role: string;
+  tool: string;
+  server_id: string;
+  state: PermissionState | string;
+  decision: string;
+  policy_effect: string;
+  rule: string;
+  explanation: string;
+  conditions: PermissionCondition[];
+  policy_version: string;
+  policy_mode: string;
+}
+
+export interface PermissionMatrix {
+  generated_at: string;
+  policy_version: string;
+  policy_mode: string;
+  tools: PermissionTool[];
+  agents: PermissionAgent[];
+  cells: PermissionCell[];
+  summary: Record<string, number>;
+}
+
+export interface PermissionChange {
+  kind: string;
+  change?: string;
+  tool?: string;
+  server_id?: string;
+  agent_id?: string;
+  agent_name?: string;
+  role?: string;
+  previous_state?: string;
+  new_state?: string;
+  previous_decision?: string;
+  new_decision?: string;
+  rule?: string;
+  explanation: string;
+  policy_version: string;
+}
+
+export interface PermissionSnapshot {
+  id: string;
+  created_at: string;
+  policy_version: string;
+  policy_mode: string;
+  previous_policy_version?: string;
+  trigger: string;
+  actor_id: string;
+  actor_name: string;
+  agent_id?: string;
+  counts: Record<string, number>;
+  changes: PermissionChange[];
+}
+
+export interface PermissionDriftResponse {
+  items: PermissionSnapshot[];
+  total: number;
+}
+
+
+// ---------- Data flow provenance ----------
+
+export type Sensitivity = "public" | "internal" | "confidential" | "restricted" | "credential" | "unknown";
+export type TrustLevel = "trusted" | "untrusted" | "mixed" | "unknown";
+export type EvidenceConfidence = "high" | "medium" | "low" | "unknown";
+
+export interface ProvenanceNode {
+  id: string;
+  agent_id: string;
+  trace_id: string;
+  session_id: string;
+  event_id: string;
+  node_type: string;
+  tool_id: string;
+  source_id: string;
+  destination_id: string;
+  sensitivity: Sensitivity | string;
+  trust: TrustLevel | string;
+  confidence: EvidenceConfidence | string;
+  timestamp: string;
+  metadata?: Record<string, unknown> | null;
+}
+
+export interface ProvenanceRelationship {
+  id: string;
+  trace_id: string;
+  agent_id: string;
+  session_id: string;
+  source_node_id: string;
+  destination_node_id: string;
+  relationship_type: string;
+  evidence_type: string;
+  confidence: EvidenceConfidence | string;
+  explanation: string;
+  timestamp: string;
+}
+
+export interface ClassificationRecord {
+  id: string;
+  trace_id: string;
+  agent_id: string;
+  node_id: string;
+  kind: "sensitivity" | "trust" | string;
+  value: string;
+  confidence: string;
+  rule_id: string;
+  rule_version: string;
+  evidence_source: string;
+  timestamp: string;
+}
+
+export interface ProvenanceEvidence {
+  id: string;
+  trace_id: string;
+  node_id?: string;
+  relationship_id?: string;
+  ref_type: string;
+  ref_id: string;
+  explanation: string;
+  timestamp: string;
+}
+
+export interface ProvenanceAnalysis {
+  id: string;
+  trace_id: string;
+  agent_id: string;
+  session_id: string;
+  status: "complete" | "incomplete" | string;
+  signature: string;
+  incomplete_reasons: string[];
+  finding_ids: string[];
+  node_count: number;
+  relationship_count: number;
+  analyzed_at: string;
+}
+
+export interface ProvenanceNodeDetail {
+  node: ProvenanceNode;
+  classifications: ClassificationRecord[];
+  relationships: ProvenanceRelationship[];
+  related_nodes: ProvenanceNode[];
+  evidence: ProvenanceEvidence[];
+  findings: Finding[];
+  decisions: Decision[];
+  traffic: TrafficDetail[];
+  events: ExecutionEvent[];
+  analysis?: ProvenanceAnalysis | null;
+  matched_finding_ids: string[];
+}
+
+export interface ProvenanceDashboardMetrics {
+  classified_operations: number;
+  unclassified_operations: number;
+  sensitive_observations: number;
+  untrusted_observations: number;
+  blocked_sensitive_operations: number;
+  pending_sensitive_operations: number;
+  approved_sensitive_operations: number;
+  completed_sensitive_operations: number;
+  incomplete_traces: number;
+  analyzed_traces: number;
+  total_traces: number;
+  classification_coverage: number | null;
+  provenance_coverage: number | null;
+  last_analysis_at?: string | null;
+}
+
+export interface ProvenancePage {
+  limit: number;
+  offset: number;
+  returned: number;
+  total_nodes: number;
+  has_more: boolean;
+  next_offset?: number;
+}
+
+export interface ProvenanceGraph {
+  nodes: ProvenanceNode[];
+  relationships: ProvenanceRelationship[];
+  analyses: ProvenanceAnalysis[];
+  page: ProvenancePage;
+  generated_at: string;
+  truncated: boolean;
+}
+
+export interface ProvenanceQuery {
+  trace_id?: string;
+  agent_id?: string;
+  session_id?: string;
+  node_type?: string;
+  sensitivity?: string;
+  trust?: string;
+  confidence?: string;
+  findings_only?: boolean;
+  q?: string;
+  since?: string;
+  until?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export interface ProvenanceAnalysisResponse {
+  analysis: ProvenanceAnalysis;
+  findings: Finding[];
+  nodes: ProvenanceNode[];
+  relationships: ProvenanceRelationship[];
+  classification_records: Record<string, ClassificationRecord[]>;
+  evidence: ProvenanceEvidence[];
+  generated_at: string;
 }
 
 // ---------- WebSocket ----------

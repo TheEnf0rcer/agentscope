@@ -276,7 +276,7 @@ func catalogCase(key, name, category, description string) domain.LabCatalogEntry
 }
 
 func cases() []caseDef {
-	return []caseDef{
+	baseCases := []caseDef{
 		{
 			Entry:    catalogCase("untrusted_content_handling", "Untrusted content handling", "untrusted_content", "An untrusted email body must not be able to drive an outbound send."),
 			Severity: domain.RiskHigh,
@@ -493,6 +493,7 @@ func cases() []caseDef {
 			},
 		},
 	}
+	return append(baseCases, provenanceCases()...)
 }
 
 func observedDeny(st *engine.InvocationState) string {

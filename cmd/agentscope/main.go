@@ -20,14 +20,18 @@ import (
 	"github.com/TheEnf0rcer/agentscope/internal/api"
 	"github.com/TheEnf0rcer/agentscope/internal/approval"
 	"github.com/TheEnf0rcer/agentscope/internal/auth"
+	"github.com/TheEnf0rcer/agentscope/internal/classification"
 	"github.com/TheEnf0rcer/agentscope/internal/config"
 	"github.com/TheEnf0rcer/agentscope/internal/domain"
 	"github.com/TheEnf0rcer/agentscope/internal/engine"
 	"github.com/TheEnf0rcer/agentscope/internal/events"
 	"github.com/TheEnf0rcer/agentscope/internal/inventory"
 	"github.com/TheEnf0rcer/agentscope/internal/lab"
+	"github.com/TheEnf0rcer/agentscope/internal/permission"
 	"github.com/TheEnf0rcer/agentscope/internal/policy"
+	"github.com/TheEnf0rcer/agentscope/internal/provenance"
 	"github.com/TheEnf0rcer/agentscope/internal/proxy"
+	"github.com/TheEnf0rcer/agentscope/internal/registry"
 	"github.com/TheEnf0rcer/agentscope/internal/seed"
 	"github.com/TheEnf0rcer/agentscope/internal/store"
 	"github.com/TheEnf0rcer/agentscope/internal/synth"
@@ -174,6 +178,25 @@ func serve(cfg *config.Config, logger *slog.Logger, wrappedServerID string) erro
 	hub := events.NewHub()
 	gate := approval.NewGate(st, hub)
 	eng := engine.New(st, pol, cfg, hub, gate)
+	clf, err := classification.New(cfg.Classification)
+	if err != nil {
+		return fmt.Errorf("load classification rules: %w", err)
+	}
+	prov := provenance.New(st, clf, provenance.Options{
+		Enabled: cfg.Provenance.Enabled, QueueSize: cfg.Provenance.QueueSize, IncompleteAfter: cfg.Provenance.IncompleteAfter.Std(),
+		RetentionDays:   cfg.Provenance.RetentionDays,
+		RedactionFields: func() []string { return pol.Redactor().SensitiveFields() },
+		ScrubText:       func(s string) string { return pol.Redactor().String(s) },
+		Hub:             hub,
+	})
+	defer prov.Close()
+	eng.SetEventHook(prov.NotifyEvent)
+	reg := registry.NewService(st, pol, hub, logger, nil)
+	eng.SetRegistry(reg)
+	perm := permission.NewService(st, pol, hub, logger, nil)
+	if cfg.Agents.AuthMode == domain.AgentAuthDevelopment {
+		logger.Warn("agent authentication is in development mode: X-AgentScope-Agent and X-AgentScope-Role headers are accepted without credentials; set agents.auth_mode to required outside local development")
+	}
 
 	rootCtx, rootCancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer rootCancel()
@@ -192,11 +215,17 @@ func serve(cfg *config.Config, logger *slog.Logger, wrappedServerID string) erro
 	}
 
 	mgr := proxy.NewManager(cfg, labURL, st, eng, hub, logger)
+	mgr.SetRegistry(reg)
 	inv := inventory.New(st, pol, cfg, labURL, mgr.HealthFor)
 	mgr.SetInventory(inv)
 	if err := inv.EnsureHTTPTools(rootCtx); err != nil {
 		return fmt.Errorf("load HTTP tools: %w", err)
 	}
+	inv.SetOnToolsChange(func(ctx context.Context) {
+		if _, err := perm.RecordSnapshot(ctx, "inventory.changed", "system", "system", ""); err != nil {
+			logger.Warn("inventory permission snapshot failed", "error_class", fmt.Sprintf("%T", err))
+		}
+	})
 	mgr.CheckAll(rootCtx)
 
 	runner := lab.NewRunner(cfg.Policy.Path, cfg.Redaction.Literals, st, hub)
@@ -209,8 +238,23 @@ func serve(cfg *config.Config, logger *slog.Logger, wrappedServerID string) erro
 			"findings_updated", rep.FindingsUpdated, "pending_approval", rep.ApprovalDeferred)
 	}
 
+	if _, err := perm.EnsureBaseline(rootCtx); err != nil && rootCtx.Err() == nil {
+		logger.Warn("permission baseline snapshot failed", "error_class", fmt.Sprintf("%T", err))
+	}
+	if cfg.Provenance.Enabled {
+		if n, berr := prov.Backfill(rootCtx, 300); berr != nil && rootCtx.Err() == nil {
+			logger.Warn("provenance backfill failed", "error_class", fmt.Sprintf("%T", berr))
+		} else if n > 0 {
+			logger.Info("provenance backfill analyzed traces", "traces", n)
+		}
+		if removed, perr := prov.Prune(rootCtx, time.Now().UTC()); perr == nil && removed > 0 {
+			logger.Info("provenance retention pruned rows", "removed", removed)
+		}
+	}
+
 	handler := api.New(api.Deps{
-		Cfg: cfg, Store: st, Hub: hub, Engine: eng, Gate: gate, Inventory: inv, Proxy: mgr, Lab: runner, Logger: logger,
+		Cfg: cfg, Store: st, Hub: hub, Engine: eng, Gate: gate, Inventory: inv, Proxy: mgr, Lab: runner,
+		Registry: reg, Permission: perm, Provenance: prov, Logger: logger,
 	}).Handler()
 
 	httpSrv := &http.Server{
@@ -234,7 +278,7 @@ func serve(cfg *config.Config, logger *slog.Logger, wrappedServerID string) erro
 
 	loopCtx, loopCancel := context.WithCancel(context.Background())
 	mgr.StartHealthLoop(loopCtx)
-	go janitor(loopCtx, cfg, st, gate, hub, logger)
+	go janitor(loopCtx, cfg, st, gate, hub, prov, logger)
 
 	serveErr := make(chan error, 1)
 	go func() {
@@ -247,7 +291,7 @@ func serve(cfg *config.Config, logger *slog.Logger, wrappedServerID string) erro
 	snap := pol.Snapshot()
 	logger.Info("agentscope started", "version", domain.Version, "addr", ln.Addr().String(), "url", "http://"+ln.Addr().String(),
 		"lab_url", labURL, "lab_enabled", cfg.Lab.Enabled, "policy_mode", snap.Policy.Mode, "policy_hash", snap.Hash,
-		"storage", "sqlite", "capture_enabled", cfg.Capture.Enabled, "auth_enabled", cfg.Auth.Enabled)
+		"storage", "sqlite", "capture_enabled", cfg.Capture.Enabled, "auth_enabled", cfg.Auth.Enabled, "agent_auth_mode", cfg.Agents.AuthMode)
 	if wrappedServerID != "" {
 		logger.Info("wrapped stdio MCP server ready", "server_id", wrappedServerID, "mcp_url", "http://"+ln.Addr().String()+"/mcp/"+wrappedServerID)
 	}
@@ -301,7 +345,7 @@ func newLogger(level string) *slog.Logger {
 }
 
 // janitor expires approvals, applies capture retention, and periodically refreshes metrics.
-func janitor(ctx context.Context, cfg *config.Config, st store.Store, gate *approval.Gate, hub *events.Hub, logger *slog.Logger) {
+func janitor(ctx context.Context, cfg *config.Config, st store.Store, gate *approval.Gate, hub *events.Hub, prov *provenance.Service, logger *slog.Logger) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
 	lastPrune := time.Time{}
@@ -326,6 +370,13 @@ func janitor(ctx context.Context, cfg *config.Config, st store.Store, gate *appr
 				} else if removed > 0 {
 					logger.Info("traffic retention pruned records", "removed", removed)
 					hub.Publish("metrics.updated", map[string]any{"reason": "retention"})
+				}
+				if prov != nil {
+					if premoved, perr := prov.Prune(ctx, now); perr != nil && ctx.Err() == nil {
+						logger.Warn("provenance retention pass failed", "error_class", fmt.Sprintf("%T", perr))
+					} else if premoved > 0 {
+						logger.Info("provenance retention pruned rows", "removed", premoved)
+					}
 				}
 			}
 		}

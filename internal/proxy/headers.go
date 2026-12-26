@@ -17,10 +17,14 @@ import (
 type Identity struct {
 	SessionID    string
 	AgentID      string
+	AgentName    string
 	Role         string
 	TraceID      string
 	ParentSpanID string
 	Untrusted    bool
+	// Trusted is true when the identity came from a verified agent credential.
+	Trusted    bool
+	AuthMethod string
 }
 
 // IdentityFromRequest derives AgentScope identity from convenience headers with legacy fallbacks.

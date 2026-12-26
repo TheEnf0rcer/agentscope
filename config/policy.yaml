@@ -212,4 +212,6 @@ redaction:
       regex: '\bxox[baprs]-[A-Za-z0-9-]{10,}\b'
     - name: sensitive_query
       regex: '(?i)\b(token|api_key|apikey|access_token|secret|password|passwd|key)=([^&\s"''#]+)'
+    - name: agentscope_agent_credential
+      regex: '\basa_[A-Za-z0-9_-]{16,}\b'
   literals: []

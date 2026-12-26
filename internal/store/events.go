@@ -10,14 +10,17 @@ import (
 	"github.com/TheEnf0rcer/agentscope/internal/domain"
 )
 
-const eventCols = `id, trace_id, span_id, parent_span_id, session_id, agent_id, server_id, traffic_id, decision_id, type, title, summary, timestamp, duration_ms, status, risk, attributes`
+const eventCols = `id, trace_id, span_id, parent_span_id, session_id, agent_id, server_id, traffic_id, decision_id, type, title, summary, timestamp, duration_ms, status, risk, origin, attributes`
 
 func scanEvent(sc rowScanner) (*domain.Event, error) {
 	var e domain.Event
 	var ts, attrs string
 	if err := sc.Scan(&e.ID, &e.TraceID, &e.SpanID, &e.ParentSpanID, &e.SessionID, &e.AgentID, &e.ServerID, &e.TrafficID, &e.DecisionID,
-		&e.Type, &e.Title, &e.Summary, &ts, &e.DurationMS, &e.Status, &e.Risk, &attrs); err != nil {
+		&e.Type, &e.Title, &e.Summary, &ts, &e.DurationMS, &e.Status, &e.Risk, &e.Origin, &attrs); err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(e.Origin) == "" {
+		e.Origin = domain.EventOriginUnknown
 	}
 	e.Timestamp = domain.ParseTime(ts)
 	if strings.TrimSpace(attrs) == "" {
@@ -45,9 +48,12 @@ func insertEvent(ctx context.Context, ex sqlExecer, e *domain.Event) error {
 	if e.Title == "" {
 		e.Title = e.Type
 	}
-	_, err := ex.ExecContext(ctx, `INSERT INTO events (`+eventCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+	if strings.TrimSpace(e.Origin) == "" {
+		e.Origin = domain.EventOriginUnknown
+	}
+	_, err := ex.ExecContext(ctx, `INSERT INTO events (`+eventCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		e.ID, e.TraceID, e.SpanID, e.ParentSpanID, e.SessionID, e.AgentID, e.ServerID, e.TrafficID, e.DecisionID,
-		e.Type, e.Title, e.Summary, domain.FormatTime(e.Timestamp), e.DurationMS, e.Status, e.Risk, ensureJSON(e.Attributes, "{}"))
+		e.Type, e.Title, e.Summary, domain.FormatTime(e.Timestamp), e.DurationMS, e.Status, e.Risk, e.Origin, ensureJSON(e.Attributes, "{}"))
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return ErrConflict
@@ -83,9 +89,12 @@ func (s *SQLite) UpdateEvent(ctx context.Context, e *domain.Event) error {
 	if e.Status == "" {
 		e.Status = "ok"
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE events SET parent_span_id=?, session_id=?, agent_id=?, server_id=?, traffic_id=?, decision_id=?, type=?, title=?, summary=?, timestamp=?, duration_ms=?, status=?, risk=?, attributes=? WHERE id=?`,
+	if strings.TrimSpace(e.Origin) == "" {
+		e.Origin = domain.EventOriginUnknown
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE events SET parent_span_id=?, session_id=?, agent_id=?, server_id=?, traffic_id=?, decision_id=?, type=?, title=?, summary=?, timestamp=?, duration_ms=?, status=?, risk=?, origin=?, attributes=? WHERE id=?`,
 		e.ParentSpanID, e.SessionID, e.AgentID, e.ServerID, e.TrafficID, e.DecisionID, e.Type, e.Title, e.Summary,
-		domain.FormatTime(e.Timestamp), e.DurationMS, e.Status, e.Risk, ensureJSON(e.Attributes, "{}"), e.ID)
+		domain.FormatTime(e.Timestamp), e.DurationMS, e.Status, e.Risk, e.Origin, ensureJSON(e.Attributes, "{}"), e.ID)
 	if err != nil {
 		return err
 	}

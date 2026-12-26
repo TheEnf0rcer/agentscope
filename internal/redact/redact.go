@@ -51,6 +51,7 @@ func DefaultPatterns() []Pattern {
 		{Name: "aws_access_key", Regex: `\bAKIA[0-9A-Z]{16}\b`},
 		{Name: "slack_token", Regex: `\bxox[baprs]-[A-Za-z0-9-]{10,}\b`},
 		{Name: "sensitive_query", Regex: `(?i)\b(token|api_key|apikey|access_token|secret|password|passwd|key)=([^&\s"'#]+)`},
+		{Name: "agentscope_agent_credential", Regex: `\basa_[A-Za-z0-9_-]{16,}\b`},
 	}
 }
 
@@ -96,6 +97,20 @@ func New(cfg Config) (*Redactor, error) {
 
 // redactQueryPatterns need to keep the captured key name for the sensitive_query pattern.
 var queryPattern = regexp.MustCompile(`(?i)\b(token|api_key|apikey|access_token|secret|password|passwd|key)=([^&\s"'#]+)`)
+
+// SensitiveFields returns the configured lowercase sensitive JSON field names.
+// Callers use these names as privacy-safe classification metadata, never their values.
+func (r *Redactor) SensitiveFields() []string {
+	if r == nil {
+		return nil
+	}
+	out := make([]string, 0, len(r.fieldSet))
+	for name := range r.fieldSet {
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
 
 // String redacts literals, patterns, and query parameters in a string.
 func (r *Redactor) String(s string) string {

@@ -5,30 +5,58 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
-	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/TheEnf0rcer/agentscope/internal/auditlog"
 	"github.com/TheEnf0rcer/agentscope/internal/auth"
 	"github.com/TheEnf0rcer/agentscope/internal/domain"
-	"github.com/TheEnf0rcer/agentscope/internal/ids"
 )
 
 type actorCtxKey struct{}
 
-// actor returns the authenticated operator for this request. Agent-facing routes and
-// disabled-auth mode fall back to "operator" or the optional X-AgentScope-Operator header.
+// principal holds the trusted operator identity id and its display name separately.
+type principal struct {
+	ActorID   string
+	ActorName string
+}
+
+func (p principal) auditActor() auditlog.Actor {
+	source := domain.ActorSourceOperatorToken
+	switch p.ActorID {
+	case "local-operator":
+		source = domain.ActorSourceLocalOperator
+	case "operator":
+		source = domain.ActorSourceOperatorToken
+	default:
+		source = domain.ActorSourceOperatorSess
+	}
+	return auditlog.Actor{ID: p.ActorID, Name: p.ActorName, Verified: true, Source: source}
+}
+
+// actor returns the authenticated operator display name for this request.
 func (s *Server) actor(r *http.Request) string {
-	if v, ok := r.Context().Value(actorCtxKey{}).(string); ok && v != "" {
-		return v
+	if p, ok := r.Context().Value(actorCtxKey{}).(principal); ok && p.ActorName != "" {
+		return p.ActorName
 	}
 	return auth.OperatorName(r.Header.Get("X-AgentScope-Operator"))
 }
 
+// actorIdentity returns the trusted id and display name of the operator.
+func (s *Server) actorIdentity(r *http.Request) auditlog.Actor {
+	if p, ok := r.Context().Value(actorCtxKey{}).(principal); ok && p.ActorName != "" {
+		return p.auditActor()
+	}
+	name := s.actor(r)
+	return auditlog.Actor{ID: name, Name: name, Verified: false, Source: domain.ActorSourceUnauth}
+}
+
 // requiresOperatorAuth reports whether path belongs to the operator dashboard API.
-// Health, auth endpoints, agent-facing routes, and static UI files stay public.
+// Health, auth endpoints, agent-facing routes, event ingestion (which authenticates the
+// agent itself in required mode), and static UI files stay public to this gate.
 func requiresOperatorAuth(path string) bool {
 	if !strings.HasPrefix(path, "/api/") {
 		return false
@@ -37,42 +65,44 @@ func requiresOperatorAuth(path string) bool {
 		return false
 	}
 	switch path {
-	case "/api/v1/health", "/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/status":
+	case "/api/v1/health", "/api/v1/auth/login", "/api/v1/auth/logout", "/api/v1/auth/status", "/api/v1/events":
 		return false
 	}
 	return true
 }
 
 // authenticate resolves the operator identity from the signed session cookie or a
-// bearer token. When auth is disabled every request is treated as a local operator.
-func (s *Server) authenticate(r *http.Request) (string, bool) {
+// bearer operator token. Agent credentials are not accepted here. When auth is disabled
+// every request is treated as a local operator.
+func (s *Server) authenticate(r *http.Request) (principal, bool) {
 	if !s.operatorAuth.Enabled() {
-		return auth.OperatorName(r.Header.Get("X-AgentScope-Operator")), true
+		return principal{ActorID: "local-operator", ActorName: auth.OperatorName(r.Header.Get("X-AgentScope-Operator"))}, true
 	}
 	if c, err := r.Cookie(auth.CookieName); err == nil {
 		if operator, _, ok := s.operatorAuth.ParseSession(c.Value, s.now()); ok {
-			return operator, true
+			return principal{ActorID: operator, ActorName: operator}, true
 		}
 	}
 	header := strings.TrimSpace(r.Header.Get("Authorization"))
 	if len(header) > 7 && strings.EqualFold(header[:7], "Bearer ") {
 		if s.operatorAuth.VerifyToken(header[7:]) {
-			return auth.OperatorName(r.Header.Get("X-AgentScope-Operator")), true
+			// The token is the trusted operator principal; the header is only a display name.
+			return principal{ActorID: "operator", ActorName: auth.OperatorName(r.Header.Get("X-AgentScope-Operator"))}, true
 		}
 	}
-	return "", false
+	return principal{}, false
 }
 
 // authGate protects operator API routes with local operator sign-in.
 func (s *Server) authGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		actor, ok := s.authenticate(r)
+		p, ok := s.authenticate(r)
 		if !ok && requiresOperatorAuth(r.URL.Path) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="agentscope"`)
 			apiError(w, http.StatusUnauthorized, "unauthorized", "Operator sign-in is required")
 			return
 		}
-		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorCtxKey{}, actor)))
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), actorCtxKey{}, p)))
 	})
 }
 
@@ -91,12 +121,12 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"auth_required": false, "authenticated": true, "operator": "operator"})
 		return
 	}
-	operator, ok := s.authenticate(r)
+	p, ok := s.authenticate(r)
 	if !ok {
 		writeJSON(w, http.StatusOK, map[string]any{"auth_required": true, "authenticated": false, "operator": ""})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"auth_required": true, "authenticated": true, "operator": operator})
+	writeJSON(w, http.StatusOK, map[string]any{"auth_required": true, "authenticated": true, "operator": p.ActorName})
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
@@ -120,31 +150,47 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "invalid_request", "token is required")
 		return
 	}
+	remote := remoteHost(r)
+	key := remote
+	if key == "" {
+		key = "unknown"
+	}
+	now := s.now()
+	if blocked, wait := s.loginLimiter.blocked(key, now); blocked {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds())+1))
+		apiError(w, http.StatusTooManyRequests, "rate_limited", "Too many failed sign-in attempts. Try again later.")
+		return
+	}
 	if !s.operatorAuth.VerifyToken(req.Token) {
-		s.log.Warn("operator sign-in failed", "remote", remoteHost(r))
+		s.loginLimiter.fail(key, now)
+		s.log.Warn("operator sign-in failed", "remote", remote)
+		s.recordAudit(r.Context(), auditlog.Actor{ID: "unauthenticated", Name: "Unauthenticated operator", Verified: false, Source: domain.ActorSourceUnauth}, domain.AuditLoginFailed, "operator", "operator", "Operator sign-in failed", map[string]any{
+			"reason": "invalid_token", "remote": remote,
+		})
 		apiError(w, http.StatusUnauthorized, "invalid_token", "Operator token is not valid")
 		return
 	}
+	s.loginLimiter.reset(key)
 	operator := auth.OperatorName(req.Operator)
 	value, expires := s.operatorAuth.NewSession(operator, s.now())
 	http.SetCookie(w, &http.Cookie{
 		Name: auth.CookieName, Value: value, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode,
 		Expires: expires, MaxAge: int(s.operatorAuth.TTL().Seconds()), Secure: r.TLS != nil,
 	})
-	s.recordAudit(r.Context(), operator, domain.AuditLogin, "operator", operator, "Operator signed in", map[string]any{
+	s.recordAudit(r.Context(), auditlog.Actor{ID: operator, Name: operator, Verified: true, Source: domain.ActorSourceOperatorSess}, domain.AuditLogin, "operator", operator, "Operator signed in", map[string]any{
 		"operator": operator, "session_expires_at": expires,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "operator": operator, "expires_at": expires})
 }
 
 func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
-	actor, ok := s.authenticate(r)
+	p, ok := s.authenticate(r)
 	http.SetCookie(w, &http.Cookie{
 		Name: auth.CookieName, Value: "", Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode,
 		Expires: time.Unix(0, 0).UTC(), MaxAge: -1, Secure: r.TLS != nil,
 	})
 	if ok && s.operatorAuth.Enabled() {
-		s.recordAudit(r.Context(), actor, domain.AuditLogout, "operator", actor, "Operator signed out", map[string]any{"operator": actor})
+		s.recordAudit(r.Context(), p.auditActor(), domain.AuditLogout, "operator", p.ActorName, "Operator signed out", map[string]any{"operator": p.ActorName})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
 }
@@ -152,9 +198,13 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 // ---------- audit log ----------
 
 var validAuditActions = map[string]bool{
-	domain.AuditLogin: true, domain.AuditLogout: true,
+	domain.AuditLogin: true, domain.AuditLogout: true, domain.AuditLoginFailed: true,
 	domain.AuditApprovalApproved: true, domain.AuditApprovalRejected: true,
 	domain.AuditPolicyReloaded: true, domain.AuditPolicyReloadFailed: true,
+	domain.AuditAgentRegistered: true, domain.AuditAgentUpdated: true, domain.AuditAgentRoleChanged: true,
+	domain.AuditAgentEnabled: true, domain.AuditAgentDisabled: true,
+	domain.AuditAgentCredentialCreated: true, domain.AuditAgentCredentialRotated: true, domain.AuditAgentCredentialRevoked: true,
+	domain.AuditAgentAuthFailed: true, domain.AuditPermissionSnapshotCreate: true,
 }
 
 func clipText(s string, max int) string {
@@ -166,23 +216,9 @@ func clipText(s string, max int) string {
 
 // recordAudit stores one audit record and broadcasts a lightweight invalidation event.
 // A storage failure is logged and never changes the response of the primary action.
-func (s *Server) recordAudit(ctx context.Context, actor, action, targetType, targetID, summary string, details map[string]any) {
-	raw := json.RawMessage("{}")
-	if details != nil {
-		if b, err := json.Marshal(details); err == nil {
-			raw = b
-		}
-	}
-	entry := &domain.AuditEntry{
-		ID: ids.New("aud"), Timestamp: s.now(), Actor: auth.OperatorName(actor), Action: action,
-		TargetType: targetType, TargetID: targetID, Summary: clipText(summary, 300), Details: raw,
-	}
-	if err := s.st.CreateAuditEntry(ctx, entry); err != nil {
-		s.log.Error("audit write failed", "action", action, "error_class", fmt.Sprintf("%T", err))
-		return
-	}
-	s.hub.Publish("audit.created", map[string]any{
-		"id": entry.ID, "action": entry.Action, "actor": entry.Actor, "target_id": entry.TargetID, "timestamp": entry.Timestamp,
+func (s *Server) recordAudit(ctx context.Context, actor auditlog.Actor, action, targetType, targetID, summary string, details map[string]any) {
+	auditlog.Write(ctx, s.st, s.hub, s.log, s.now(), auditlog.Record{
+		Actor: actor, Action: action, TargetType: targetType, TargetID: targetID, Summary: summary, Details: details,
 	})
 }
 
@@ -190,12 +226,18 @@ func (s *Server) handleAuditList(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	action := strings.TrimSpace(q.Get("action"))
 	actor := strings.TrimSpace(q.Get("actor"))
+	targetType := strings.TrimSpace(q.Get("target_type"))
+	targetID := strings.TrimSpace(q.Get("target_id"))
 	if action != "" && !validAuditActions[action] {
 		apiError(w, http.StatusBadRequest, "invalid_request", "unknown action filter")
 		return
 	}
 	if len(actor) > 80 {
 		apiError(w, http.StatusBadRequest, "invalid_request", "actor filter is too long")
+		return
+	}
+	if len(targetType) > 40 || len(targetID) > 128 {
+		apiError(w, http.StatusBadRequest, "invalid_request", "target filter is too long")
 		return
 	}
 	limit, err := parseLimit(r, 100, 500)
@@ -208,7 +250,7 @@ func (s *Server) handleAuditList(w http.ResponseWriter, r *http.Request) {
 		apiError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	f := domain.AuditFilter{Action: action, Actor: actor, Limit: limit, Offset: offset}
+	f := domain.AuditFilter{Action: action, Actor: actor, TargetType: targetType, TargetID: targetID, Limit: limit, Offset: offset}
 	total, err := s.st.CountAuditEntries(r.Context(), f)
 	if err != nil {
 		apiError(w, http.StatusInternalServerError, "internal_error", "Could not load audit log")
@@ -309,14 +351,19 @@ func (s *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
 	}
 	var buf bytes.Buffer
 	cw := csv.NewWriter(&buf)
-	if err := cw.Write([]string{"id", "timestamp", "actor", "action", "target_type", "target_id", "summary", "details"}); err != nil {
+	if err := cw.Write([]string{"id", "timestamp", "actor", "action", "target_type", "target_id", "summary", "details", "actor_id", "actor_name", "actor_verified", "actor_source"}); err != nil {
 		apiError(w, http.StatusInternalServerError, "internal_error", "Could not build audit export")
 		return
 	}
 	for _, e := range items {
+		verified := "false"
+		if e.ActorVerified {
+			verified = "true"
+		}
 		row := []string{
 			csvSafe(e.ID), csvSafe(e.Timestamp.UTC().Format(time.RFC3339Nano)), csvSafe(e.Actor), csvSafe(e.Action),
 			csvSafe(e.TargetType), csvSafe(e.TargetID), csvSafe(e.Summary), csvSafe(string(e.Details)),
+			csvSafe(e.ActorID), csvSafe(e.ActorName), verified, csvSafe(e.ActorSource),
 		}
 		if err := cw.Write(row); err != nil {
 			apiError(w, http.StatusInternalServerError, "internal_error", "Could not build audit export")

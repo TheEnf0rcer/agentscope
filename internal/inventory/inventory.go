@@ -20,12 +20,13 @@ type HealthFunc func(serverID string) domain.Health
 
 // Service assembles inventory views and applies observed capability updates.
 type Service struct {
-	st      store.Store
-	pol     *policy.Engine
-	cfg     *config.Config
-	labURL  string
-	health  HealthFunc
-	nowFunc func() time.Time
+	st            store.Store
+	pol           *policy.Engine
+	cfg           *config.Config
+	labURL        string
+	health        HealthFunc
+	nowFunc       func() time.Time
+	onToolsChange func(ctx context.Context)
 }
 
 // New creates an inventory service.
@@ -33,10 +34,52 @@ func New(st store.Store, pol *policy.Engine, cfg *config.Config, labURL string, 
 	return &Service{st: st, pol: pol, cfg: cfg, labURL: labURL, health: health, nowFunc: func() time.Time { return time.Now().UTC() }}
 }
 
+// SetOnToolsChange registers a callback that runs after a tool is added or its
+// classification-relevant metadata changes. Permission snapshots use it.
+func (s *Service) SetOnToolsChange(fn func(ctx context.Context)) { s.onToolsChange = fn }
+
+func (s *Service) notifyToolsChanged(ctx context.Context) {
+	if s.onToolsChange != nil {
+		s.onToolsChange(ctx)
+	}
+}
+
+func toolMetadataChanged(prev *domain.Tool, next *domain.Tool) bool {
+	if prev == nil {
+		return true
+	}
+	if prev.Description != next.Description || prev.OwnerRisk != next.OwnerRisk || prev.ReadOnly != next.ReadOnly ||
+		prev.Destination != next.Destination || prev.MemoryIntegration != next.MemoryIntegration {
+		return true
+	}
+	if strings.Join(prev.DeclaredPermissions, "\x00") != strings.Join(next.DeclaredPermissions, "\x00") {
+		return true
+	}
+	if !jsonEqual(prev.InputSchema, next.InputSchema) || !jsonEqual(prev.OutputSchema, next.OutputSchema) {
+		return true
+	}
+	return false
+}
+
+func jsonEqual(a, b json.RawMessage) bool {
+	ta, tb := strings.TrimSpace(string(a)), strings.TrimSpace(string(b))
+	if ta == tb {
+		return true
+	}
+	if ta == "" || ta == "null" {
+		ta = "{}"
+	}
+	if tb == "" || tb == "null" {
+		tb = "{}"
+	}
+	return ta == tb
+}
+
 // EnsureHTTPTools writes configured HTTP tools into the inventory. It is idempotent and
 // keeps observed counters because the store upsert does not overwrite them.
 func (s *Service) EnsureHTTPTools(ctx context.Context) error {
 	now := s.nowFunc()
+	changed := false
 	for _, t := range s.cfg.HTTPTools {
 		schema, err := json.Marshal(t.InputSchema)
 		if err != nil {
@@ -50,9 +93,22 @@ func (s *Service) EnsureHTTPTools(ctx context.Context) error {
 			ReadOnly: t.ReadOnly, Destination: t.Destination, OwnerRisk: risk, MemoryIntegration: t.MemoryIntegration,
 			CreatedAt: now, UpdatedAt: now,
 		}
+		prev, gerr := s.st.GetTool(ctx, "http-api", t.Name)
+		if gerr != nil && !errors.Is(gerr, store.ErrNotFound) {
+			return gerr
+		}
+		if gerr != nil {
+			prev = nil
+		}
+		if toolMetadataChanged(prev, tool) {
+			changed = true
+		}
 		if err := s.st.UpsertTool(ctx, tool); err != nil {
 			return err
 		}
+	}
+	if changed {
+		s.notifyToolsChanged(ctx)
 	}
 	return nil
 }
@@ -159,6 +215,7 @@ func (s *Service) ObserveResult(ctx context.Context, serverID, method string, re
 		at = s.nowFunc()
 	}
 	at = at.UTC()
+	toolsChanged := false
 	var envelope map[string]json.RawMessage
 	if err := json.Unmarshal(result, &envelope); err != nil || envelope == nil {
 		return errors.New("list result is not a JSON object")
@@ -183,10 +240,18 @@ func (s *Service) ObserveResult(ctx context.Context, serverID, method string, re
 				continue
 			}
 			t, err := s.st.GetTool(ctx, serverID, adv.Name)
+			var prev *domain.Tool
 			if errors.Is(err, store.ErrNotFound) {
 				t = &domain.Tool{ServerID: serverID, Name: adv.Name, OwnerRisk: domain.RiskMedium, DeclaredPermissions: []string{}, CreatedAt: at}
 			} else if err != nil {
 				return err
+			}
+			if t != nil {
+				cp := *t
+				cp.InputSchema = append(json.RawMessage(nil), t.InputSchema...)
+				cp.OutputSchema = append(json.RawMessage(nil), t.OutputSchema...)
+				cp.DeclaredPermissions = append([]string(nil), t.DeclaredPermissions...)
+				prev = &cp
 			}
 			t.Description = truncate(adv.Description, 2000)
 			if len(adv.InputSchema) > 0 && string(adv.InputSchema) != "null" {
@@ -203,6 +268,9 @@ func (s *Service) ObserveResult(ctx context.Context, serverID, method string, re
 			t.UpdatedAt = at
 			if ann, ok := s.cfg.ToolAnnotations[adv.Name]; ok {
 				applyAnnotation(t, ann)
+			}
+			if toolMetadataChanged(prev, t) {
+				toolsChanged = true
 			}
 			if err := s.st.UpsertTool(ctx, t); err != nil {
 				return err
@@ -253,6 +321,9 @@ func (s *Service) ObserveResult(ctx context.Context, serverID, method string, re
 				Arguments: args, Advertised: true, AdvertisedAt: &at, UpdatedAt: at,
 			})
 		}
+	}
+	if toolsChanged {
+		s.notifyToolsChanged(ctx)
 	}
 	return nil
 }

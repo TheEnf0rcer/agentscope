@@ -1,6 +1,6 @@
 # AgentScope Architecture
 
-Status: implemented. This document records the design contract for the first release.
+Status: implemented. This document records the design contract, including the Trusted Agent Identity and Permission Intelligence milestone. See `docs/IDENTITY.md` for the identity model and migration plan.
 
 ## 1. Product boundary
 
@@ -44,9 +44,12 @@ Verified against the official MCP documentation on 2026-12-26:
  |    BeginInvocation -> policy gate -> approval gate           |
  |    -> transport executor -> FinishInvocation -> events       |
  |                                                              |
+ |  Agent auth gate (required mode: Bearer asa_...)             |
+ |  Agent registry / credential verifier (SHA-256)              |
  |  Policy engine (YAML, JSON Schema, rules)                    |
+ |  Permission matrix and versioned drift snapshots             |
  |  Inventory service      Finding service     Lab runner       |
- |  Redactor               Tracer (W3C/OTLP)   Seeder           |
+ |  Audit log service      Redactor            Tracer (W3C/OTLP)|
  |  Store interface  -----> SQLite (modernc, pure Go)           |
  |                                                              |
  |  MCP inspection proxy (/mcp/{server_id})                     |
@@ -66,7 +69,7 @@ Verified against the official MCP documentation on 2026-12-26:
 
 ## 3. Core design decisions
 
-1. **Local first, loopback by default.** Server, lab, and upstream defaults bind `127.0.0.1`. A wider bind requires an explicit environment or config value. This is a single-operator workbench; dashboard authentication is a reverse-proxy concern and is documented as an assumption.
+1. **Local first, loopback by default.** Server, lab, and upstream defaults bind `127.0.0.1`. A wider bind requires an explicit environment or config value. This is a single-operator workbench: the dashboard uses local operator sign-in (token + signed cookie or bearer token), and agent-facing routes use independent registered agent credentials in `required` mode (the built-in default and `config/agentscope.yaml`; the separate demo config `config/agentscope.dev.yaml` selects explicit `development` mode). A shared deployment still needs TLS and network controls.
 2. **Redact before persist.** Request bodies, arguments, headers, responses, events, findings evidence, exports, and logs pass through the redactor before storage or output. Raw tokens never enter SQLite or log lines. Configured literal secrets are replaced in the same pass. Captured bodies are bounded by `capture.max_body_bytes`.
 3. **Protocol code is separate from business logic.** The MCP proxy parses, validates, forwards, and streams. Policy, approval, recording, findings, and inventory are services. The HTTP gateway and MCP proxy call the same `Engine.BeginInvocation` / `Engine.FinishInvocation` functions.
 4. **Two graphs are kept separate.** Traffic and policy decisions are facts about one call. Execution events form a trace graph (asset-like call facts plus agent-reported events). Edges come only from `trace_id` and `parent_span_id`.
@@ -87,6 +90,7 @@ Verified against the official MCP documentation on 2026-12-26:
 ├── internal/
 │   ├── api/                 REST handlers, middleware, WebSocket, static UI mount
 │   ├── approval/            approval queue, waiters, expiry
+│   ├── auditlog/            shared audit writer and bounded failure limiter
 │   ├── config/              YAML + environment config, validation
 │   ├── domain/              shared data types
 │   ├── engine/              BeginInvocation / FinishInvocation pipeline
@@ -95,9 +99,11 @@ Verified against the official MCP documentation on 2026-12-26:
 │   ├── inventory/           tools/resources/prompts inventory + authorization view
 │   ├── lab/                 lab HTTP services, catalog, regression runner
 │   ├── mockmcp/             mock MCP server and SDK catalog (shared)
-│   ├── policy/              YAML schema, compile, evaluate, authorization view
-│   ├── proxy/               JSON-RPC validation, HTTP/stdio upstreams, SSE, HTTP tool gateway
-│   ├── redact/              headers, JSON, strings, literals
+│   ├── permission/          permission matrix computation, snapshots, drift
+│   ├── policy/              YAML schema, compile, evaluate, authorization view, Explain
+│   ├── proxy/               JSON-RPC validation, agent auth, HTTP/stdio upstreams, SSE, HTTP tool gateway
+│   ├── redact/              headers, JSON, strings, literals (including asa_ credentials)
+│   ├── registry/            agent registry, credential issue/rotate/revoke/auth, limits
 │   ├── seed/                deterministic demo data and seeded scenarios
 │   ├── store/               Store interface + SQLite implementation, findings/lab/dashboard queries
 │   ├── synth/               in-memory synthetic services (email, tickets, docs, CRM, infra, memory)
@@ -107,7 +113,7 @@ Verified against the official MCP documentation on 2026-12-26:
 ├── config/
 │   ├── agentscope.yaml      example runtime config
 │   └── policy.yaml          example declarative policy
-├── docs/                    architecture, database, API, policy, threat model, roadmap
+├── docs/                    architecture, identity, database, API, policy, threat model, roadmap
 ├── scripts/                 helper scripts (build, run demo, e2e server, smoke)
 ├── .github/workflows/ci.yml
 ├── Dockerfile
@@ -126,10 +132,10 @@ The Go module path is `github.com/TheEnf0rcer/agentscope`. The frontend is expor
 Endpoint: `POST|GET|DELETE /mcp/{server_id}`.
 
 1. Validate `Origin` (absent, same host, or in `server.allowed_origins`), body size, content type, and JSON-RPC envelope. JSON-RPC batches and malformed objects are rejected safely with JSON-RPC errors.
-2. Derive session, agent, role, trace context, and trust label from headers (`X-AgentScope-Session`, `X-AgentScope-Agent`, `X-AgentScope-Role`, `traceparent`, `X-AgentScope-Trace-Id`, `X-AgentScope-Parent-Span-Id`, `X-AgentScope-Content-Trust`) or legacy `Mcp-Session-Id`. The session id is echoed as `X-AgentScope-Session`. For legacy `initialize`, a generated `Mcp-Session-Id` is returned for stdio upstreams; HTTP upstream session ids pass through.
+2. Authenticate the agent before parsing JSON-RPC. In `required` mode the registry verifies `Authorization: Bearer asa_...` against a SHA-256 verifier, checks enabled and expiry, and enforces the optional request quota and session budget; identity and role come only from the registry row. In explicit `development` mode, identity and role are read from headers. Then derive session, trace context, and trust label (`X-AgentScope-Session`, `traceparent`, `X-AgentScope-Trace-Id`, `X-AgentScope-Parent-Span-Id`, `X-AgentScope-Content-Trust`) or legacy `Mcp-Session-Id`. The session id is echoed as `X-AgentScope-Session`. For legacy `initialize`, a generated `Mcp-Session-Id` is returned for stdio upstreams; HTTP upstream session ids pass through.
 3. For `tools/call`: extract tool name and arguments, call `Engine.BeginInvocation`. If blocked, return a JSON-RPC error response (HTTP 200) and do not contact the upstream. If pending approval, wait until a decision, timeout, or client cancel.
 4. Forward to the upstream:
-   - **Streamable HTTP:** rebuild the request to the configured URL, preserve end-to-end and `Mcp-*` headers, strip AgentScope headers, stream the upstream response unchanged (JSON or SSE), and flush each chunk. GET (legacy SSE) and DELETE (legacy session end) forward when the upstream is HTTP.
+   - **Streamable HTTP:** rebuild the request to the configured URL, preserve end-to-end and `Mcp-*` headers, strip incoming `Authorization`, cookies, `X-AgentScope-*`, `Origin`, `Referer`, and `Sec-*` headers, apply only configured upstream auth headers, stream the upstream response unchanged (JSON or SSE), and flush each chunk. GET (legacy SSE) and DELETE (legacy session end) forward when the upstream is HTTP.
    - **stdio:** remap the JSON-RPC request id to an AgentScope id, write one newline-delimited line to the child stdin, read responses from stdout, restore the client id, and stream progress notifications as SSE if a notification arrives before the final response (otherwise return JSON). Malformed stdout lines are skipped and logged without content. Child stderr is drained and discarded; it is never logged or stored. The child is restarted lazily after an unexpected exit.
 5. `Engine.FinishInvocation` records duration, status, sanitized response, stream flag, notifications count, and the `tool_response` event. For `tools/list`, `resources/list`, and `prompts/list` responses, the inventory updater parses advertised capabilities. For `resources/read` and `prompts/get`, observed counters increment.
 6. Non-tool methods are forwarded and recorded as traffic with `policy_action = not_evaluated`. Notifications return HTTP 202 when the upstream accepts them.
@@ -184,7 +190,7 @@ Mode application: `observe` sets applied action `allow` for every verdict; `requ
 - Header names are case-insensitive: `authorization`, `proxy-authorization`, `cookie`, `set-cookie`, `x-api-key`, `api-key`, `x-auth-token`.
 - JSON keys are matched case-insensitively: `password`, `passwd`, `secret`, `token`, `api_key`, `apikey`, `access_token`, `refresh_token`, `client_secret`, `authorization`, `cookie`, `session_token`, `private_key`.
 - Form-encoded bodies (`application/x-www-form-urlencoded`) are matched with the same field names when the payload is clearly a form body (no whitespace, quotes, or JSON braces).
-- Regex patterns cover bearer tokens, common key prefixes (`sk-`, `ghp_`, `github_pat_`, `AKIA`, `xoxb-`), `key=value` query parameters, and configured literals.
+- Regex patterns cover bearer tokens, common key prefixes (`sk-`, `ghp_`, `github_pat_`, `AKIA`, `xoxb-`), `key=value` query parameters, configured literals, and the built-in AgentScope agent credential pattern (`asa_...`, `agentscope_agent_credential`).
 - Replacement is `[REDACTED]`. Literal values come from `redaction.literals` and `AGENTSCOPE_REDACT_VALUES` (comma-separated).
 - Redaction applies to strings inside nested JSON, argument objects, headers, event attributes, findings evidence, exports, and error previews. The stored traffic copies are always sanitized; the live upstream still receives the original arguments.
 
@@ -196,9 +202,9 @@ Sources: (a) explicit MCP server config, (b) owner tool annotations in config, (
 
 In-memory synthetic services on loopback: email, tickets, documents, customer database, infrastructure, and persistent memory. A second mock MCP server runs over Streamable HTTP at `/mcp`; the standalone `mock-mcp` process speaks stdio against an equivalent in-memory synthetic store.
 
-The regression runner executes ten deterministic cases in an isolated in-memory SQLite database (so live data is not changed), using the real policy engine, approval gate, redactor, and memory service. It records run summaries and per-test results in the main database. Findings created from lab scenarios are deduplicated by fingerprint so repeated runs update `last_seen` and `occurrences`.
+The regression runner executes 38 deterministic cases in an isolated in-memory SQLite database (so live data is not changed), using the real policy engine, approval gate, redactor, memory service, classification engine, and provenance service. It records run summaries and per-test results in the main database. Findings created from lab scenarios are deduplicated by fingerprint so repeated runs update `last_seen` and `occurrences`.
 
-Cases: untrusted content handling, role permission enforcement, input schema validation, sensitive information redaction, approval workflow, memory integrity, unexpected tool invocation, excessive tool-call loops, cross-session isolation, trusted/untrusted data separation.
+Core cases (10): untrusted content handling, role permission enforcement, input schema validation, sensitive information redaction, approval workflow, memory integrity, unexpected tool invocation, excessive tool-call loops, cross-session isolation, trusted/untrusted data separation. Provenance/classification scenarios (28): rule-based sensitivity and trust, structured field and schema rules, credential fields and redaction preservation, deterministic conflicts, unknown classification, missing destination, untrusted protected operation correlation, correlation requirements, agent-reported unverified events, sensitive outbound action states (proposed/blocked/completed), approval interactions and missing approval evidence, incomplete traces and missing metadata/policy decisions, duplicate/idempotent processing, retention and pruning, agent isolation, session isolation, unknown metrics, and analysis coverage. The API lab run is bounded to 90 seconds; the runner keeps per-case contexts bounded.
 
 ### 5.7 Findings
 
@@ -220,16 +226,54 @@ Every metric comes from a single backend query service over SQLite and the serve
 - Findings by severity: open findings grouped by severity (excludes `resolved` and `false_positive`).
 - Activity series: 12 buckets over the last 24 hours (invocations, blocked, average latency).
 
+### 5.9 Agent registry, credentials, and limits
+
+- `internal/registry.Service` owns create/update/enable/disable, credential issue/rotate/revoke/authenticate, policy role validation, and limit checks. It stores only credential metadata and a SHA-256 verifier in SQLite; the plaintext credential (`asa_` + base64url of 32 random bytes) is returned once by the operator API. Credential matching uses the unique verifier lookup and constant-time comparison.
+- `agents.auth_mode` is `required` by default and `development` only when explicitly configured; the server logs a warning in development mode. In `required` mode `X-AgentScope-Agent` and `X-AgentScope-Role` are ignored, operator credentials fail on agent routes, and agent credentials fail on operator routes.
+- Optional limits: `request_quota` counts captured requests in a fixed 60-second window; `session_budget` counts captured tool calls for the agent id and session id. `expires_at` is checked at authentication time.
+- Authentication failures write bounded `agent.auth_failed` audit records (per agent for known agents; per remote host for unknown credentials; 30-second limiter). Unknown credentials never write a prefix or a hash.
+- The caller's `Authorization` header is never forwarded to upstream MCP or HTTP servers. Upstream secrets stay in server configuration.
+
+### 5.10 Permission matrix and drift
+
+- `internal/policy.Explain` runs the evaluator's ordered checks against an inventory tool and a role without arguments or session state. Runtime checks (argument schemas, session binding, memory guard, untrusted content, rate limits, duration, budgets) become conditions; a cell with any condition is `conditional` and keeps the underlying decision. Undefined roles yield `unknown`. See `docs/IDENTITY.md` and `docs/API.md` section 14.
+- `internal/permission.Service` computes matrices from the active policy snapshot, registered agents, and inventory rows. It never calls upstream tools. Observed unregistered agents are excluded.
+- Snapshots (`permission_snapshots`) store the matrix, policy version, previous version, trigger, timestamp, trusted `actor_id`/`actor_name`, optional agent id, and drift changes. `EnsureBaseline` records a startup snapshot when none exists or the policy hash changed; policy reloads and agent create/update/enable/disable record snapshots through the same service. Drift classifies changes as newly allowed, newly denied, new approval, approval removed, conditional changed, or unknown/unresolved.
+
+### 5.11 Operator authentication and audit hardening
+
+- `internal/auditlog` centralizes audit writes and identity separation: `actor_id` is the trusted principal and `actor_name` is the display name; legacy `actor` equals `actor_name`. Policy reload, agent lifecycle, credential operations, approvals, sign-in/out, failed sign-ins, bounded agent authentication failures, and permission snapshots all use it.
+- Operator sign-in is rate-limited per remote host in memory (`auth.login_max_attempts`, default 10, `auth.login_window`, default 5m). Extra attempts return HTTP 429 `rate_limited` with `Retry-After`; success resets the counter. Failed attempts inside the limit write `auth.login_failed` without token values.
+
+
+### 5.12 Data flow provenance and classification
+
+- `internal/classification` is a pure deterministic engine over `Context` values (tool, server, destination, resource, owner risk, read-only, permissions, declared input/output schemas, structured field names, redaction fields). It returns sensitivity and trust results with confidence, rule id/version, evidence source, and timestamp, plus conflict suffixes. Caller-supplied labels and raw values are not part of the input type. It integrates with redaction by treating configured redaction field names as credential evidence and emitting only field names. See `docs/PROVENANCE.md`.
+- `internal/provenance.Service` consumes execution events through a non-blocking `NotifyEvent` hook called by `internal/engine` after events are published. A bounded queue with coalescing and two background workers analyses traces off the request path. `SyncTrace` loads stored sanitised events, traffic, decisions and approvals for one trace, builds stable-hash nodes, relationships, classification records and evidence, runs defensive analysis, and atomically replaces derived rows plus upserts trace-scoped findings. A signature skips unchanged re-analysis.
+- `internal/provenance/analyze.go` builds the graph model: 9 node types, 13 relationship types, four evidence types (`direct_observation`, `agent_report`, `correlation`, `inference`), explicit action states (`proposed`, `blocked`, `approved`, `completed`), incomplete reasons, and findings for eight defensive categories. Correlation requires the same agent, session, and trace, earlier external content, a later non-read-only operation, and at least one shared application field name (JSON-RPC envelopes are excluded); it is always low confidence and never claims confirmed transfer. Analysis never reads raw model reasoning.
+- `internal/store` adds provenance tables, indexed queries, pagination, `ReplaceTraceProvenance`, `PruneProvenance`, `ProvenanceMetrics`, and trace-scoped finding helpers. `internal/store/findings.go` scopes findings by trace and resolves stale provenance findings after re-analysis.
+- `cmd/agentscope` wires the classification engine from config and redaction field names, starts the provenance service, runs startup backfill for traces without an analysis and retries incomplete analyses, and runs periodic retention pruning with the traffic janitor.
+- Dashboard `metrics.provenance` is computed from stored sanitised provenance/findings/analyses, never estimated. Coverage fields are `null` with zero denominators.
+- The Data Flow page (`web/src/app/provenance/page.tsx`, `web/src/components/graph/data-flow-graph.tsx`) is a custom React Flow view layered by node type per trace; it shares the existing graph page shell patterns, badges, and API client. It provides search and filters, trace/agent/session/classification/trust/confidence/time filtering, findings highlight and finding-only mode, fit-to-screen, expand/collapse, minimap, legend, and an 8-tab evidence inspector with navigation to the execution graph, traffic, agent detail, permission matrix, findings, and audit records.
+- `internal/events` and event DTOs add `origin` (`proxy_observed` or `agent_reported`) and WebSocket invalidation for provenance changes. The engine sets `proxy_observed` for events it records; agent ingest authenticates the agent in `required` mode and stores `agent_reported` events as unverified.
+
+Key bounds: queue size default 1024 with coalescing and drop counter, two workers, per-trace analysis is serialised, classification inputs are bounded by stored schema/field lists, graph page max 1000 nodes, findings deduplicated by fingerprint, retention default 30 days.
+
 ## 6. Core Go contracts
 
 The contracts live in code; the main entry points are:
 
 - `internal/store`: the `Store` repository interface below, implemented by `store.SQLite`. `Dialect` holds driver-specific pragmas and a placeholder-rebinding hook.
-- `internal/policy`: `Engine` with `Evaluate`, `Reload`, `Snapshot`, `DescribeAuthorization`, `Path`, and `Redactor`. Compiled `Snapshot` values are immutable.
-- `internal/engine`: `Engine.BeginInvocation` and `Engine.FinishInvocation` drive policy, approval, capture, and events for the MCP proxy and HTTP gateway.
+- `internal/policy`: `Engine` with `Evaluate`, `Reload`, `Snapshot`, `DescribeAuthorization`, `Path`, and `Redactor`; `Explain` produces matrix cells and conditions. Compiled `Snapshot` values are immutable.
+- `internal/registry`: `Service` with `Create`, `Update`, `SetEnabled`, `IssueCredential`, `RotateCredential`, `RevokeCredential`, `Authenticate`, `CheckLimits`, `RecordAuthFailure`, and `PolicyRoles`.
+- `internal/permission`: `Service` with `Matrix`, `RecordSnapshot`, `EnsureBaseline`, `Drift`, plus pure `ComputeMatrix` and `DiffMatrices`.
+- `internal/auditlog`: `Write` and `Actor{ID, Name}` with a shared bounded limiter.
+- `internal/engine`: `Engine.BeginInvocation` and `Engine.FinishInvocation` drive policy, approval, capture, and events for the MCP proxy and HTTP gateway. `InvocationInput` carries trusted `AgentName`, `IdentityTrusted`, and `AuthMethod` alongside the agent id and role.
 - `internal/approval`: `Gate` with `Request`, `Decide`, `Pending`, and `Expire` coordinates waiting callers and approval persistence.
 - `internal/events`: `Hub` with `Publish` and `Subscribe` fans messages out to WebSocket clients.
 - `internal/proxy`: `Manager` owns configured upstreams, health checks, the MCP handler, and the HTTP tool gateway.
+- `internal/classification`: `Engine` with deterministic `Classify` over tool/server/destination/resource/schema/field context, conflict resolution, fingerprint, and built-in rules.
+- `internal/provenance`: `Service` with `NotifyEvent`, `SyncTrace`, `Backfill`, `Reanalyze`, `Prune`, graph/node/analysis queries, and defensive analysis.
 
 ```go
 // internal/store
@@ -307,15 +351,15 @@ type Store interface {
 }
 ```
 
-`Store` is implemented by `store.SQLite` using plain SQL, `ON CONFLICT` upserts, TEXT ids generated in Go, and integer 0/1 booleans. `SQLiteDialect` provides the SQLite pragmas, and `Dialect.Rebind` is a helper for translating `?` placeholders in another driver. No PostgreSQL driver is shipped or claimed as tested; adding one means wiring placeholder rebinding into the query layer, importing the driver, and running the same store tests. See `docs/DATABASE.md`.
+The interface also includes registry, permission snapshot, audit log, and audit target query methods; see `docs/DATABASE.md` for the tables and `docs/API.md` for the consuming endpoints. `Store` is implemented by `store.SQLite` using plain SQL, `ON CONFLICT` upserts, TEXT ids generated in Go, and integer 0/1 booleans. `SQLiteDialect` provides the SQLite pragmas, and `Dialect.Rebind` is a helper for translating `?` placeholders in another driver. No PostgreSQL driver is shipped or claimed as tested; adding one means wiring placeholder rebinding into the query layer, importing the driver, and running the same store tests. See `docs/DATABASE.md`.
 
 ## 7. Configuration and environment
 
 Precedence: built-in defaults < YAML file < environment variables < command-line flags.
 
-All supported environment variables are listed in `.env.example`. Key ones: `AGENTSCOPE_CONFIG`, `AGENTSCOPE_ADDR`, `AGENTSCOPE_DB_DSN` (or `AGENTSCOPE_DATA_DIR`), `AGENTSCOPE_POLICY_PATH`, `AGENTSCOPE_LAB_ADDR`, `AGENTSCOPE_LAB_ENABLED`, `AGENTSCOPE_DEMO_SEED`, `AGENTSCOPE_DEMO_RUN_LAB`, `AGENTSCOPE_ALLOWED_ORIGINS`, `AGENTSCOPE_LOG_LEVEL`, `AGENTSCOPE_REDACT_VALUES`, `AGENTSCOPE_CAPTURE_ENABLED`, `AGENTSCOPE_CAPTURE_RETENTION_DAYS`, `AGENTSCOPE_UPSTREAM_TIMEOUT`.
+All supported environment variables are listed in `.env.example`. Key ones: `AGENTSCOPE_CONFIG`, `AGENTSCOPE_ADDR`, `AGENTSCOPE_DB_DSN` (or `AGENTSCOPE_DATA_DIR`), `AGENTSCOPE_POLICY_PATH`, `AGENTSCOPE_AGENT_AUTH_MODE` (`required` or `development`), `AGENTSCOPE_AUTH_LOGIN_MAX_ATTEMPTS`, `AGENTSCOPE_AUTH_LOGIN_WINDOW`, `AGENTSCOPE_LAB_ADDR`, `AGENTSCOPE_LAB_ENABLED`, `AGENTSCOPE_DEMO_SEED`, `AGENTSCOPE_DEMO_RUN_LAB`, `AGENTSCOPE_ALLOWED_ORIGINS`, `AGENTSCOPE_LOG_LEVEL`, `AGENTSCOPE_REDACT_VALUES`, `AGENTSCOPE_CAPTURE_ENABLED`, `AGENTSCOPE_CAPTURE_RETENTION_DAYS`, `AGENTSCOPE_UPSTREAM_TIMEOUT`.
 
-Validation fails startup on: missing/invalid YAML, bad policy, invalid regex, unsupported storage driver, bad URL scheme, missing stdio command, negative limits, capture size > 16 MiB, bad durations, invalid server ids, or duplicate tool names inside `http_tools`.
+Validation fails startup on: missing/invalid YAML, bad policy, invalid regex, unsupported storage driver, bad URL scheme, missing stdio command, negative limits, capture size > 16 MiB, bad durations, invalid server ids, duplicate tool names inside `http_tools`, or an unknown `agents.auth_mode` value.
 
 ## 8. Graceful shutdown and resource bounds
 
@@ -327,10 +371,10 @@ Validation fails startup on: missing/invalid YAML, bad policy, invalid regex, un
 
 - Next.js App Router, static export (`output: "export"`), client-side data loading from `/api/v1` (same origin by default; `NEXT_PUBLIC_API_BASE` can point to another allowed origin). Query parameters hold selected ids so export works on any static host.
 - shadcn/ui-style components (Button, Card, Badge, Input, Select, Tabs, Sheet, Table, Textarea, Skeleton), plus shared page header, metric card, JSON viewer, event timeline, and state components.
-- Pages: Dashboard, Traffic, Inventory, Execution Graph, Policies, Validation Lab, Findings.
+- Pages: Dashboard, Traffic, Inventory, Execution Graph, Policies, Validation Lab, Findings, Agents (overview and detail), Permission matrix (with drift history), Audit log. The Agents sidebar group links Agent overview (`/agents`) and Permission matrix (`/agents/matrix`). Findings and Traffic accept an `agent` query filter linked from the agent detail page.
 - Shared WebSocket hook reconnects with backoff and debounces data refreshes. The dashboard never computes metrics in the browser; it renders backend values.
 - React Flow (`@xyflow/react`) uses one custom node that renders the nine observable event types with distinct icons/colors, expand/collapse, risk highlighting, zoom/pan, minimap, timeline, live updates, and side-by-side trace comparison. TanStack Table drives traffic and findings tables. Recharts renders activity, latency, and severity charts.
 
 ## 10. Logging
 
-Structured JSON logs via `log/slog`. Log fields are limited to request id, method, path, status, duration, ids, tool name, decision effect/reason, and error class. Bodies, headers, arguments, query strings, tokens, cookies, and upstream stderr are never logged. Redaction counters may be logged without values.
+Structured JSON logs via `log/slog`. Log fields are limited to request id, method, path, status, duration, ids, tool name, decision effect/reason, and error class. Bodies, headers, arguments, query strings, tokens, cookies, agent credentials, operator tokens, and upstream stderr are never logged. Redaction counters may be logged without values.

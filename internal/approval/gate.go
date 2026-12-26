@@ -173,6 +173,57 @@ func (g *Gate) finish(id, desired, decidedBy, note string) string {
 	return desired
 }
 
+// InvalidateAgent rejects pending approvals for one agent and wakes any waiting callers.
+// It is used when the agent is disabled, its role changes, or its credential is revoked
+// while an approval is pending. The note starts with "invalidated:" so callers can tell
+// this apart from a reviewer rejection.
+func (g *Gate) InvalidateAgent(ctx context.Context, agentID, reason string) (int, error) {
+	if strings.TrimSpace(agentID) == "" {
+		return 0, nil
+	}
+	if strings.TrimSpace(reason) == "" {
+		reason = "agent authorisation changed"
+	}
+	rows, err := g.st.ListApprovals(ctx, domain.ApprovalFilter{Status: domain.ApprovalPending, AgentID: agentID, Limit: 500})
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	g.mu.Lock()
+	var wake []chan string
+	for i := range rows {
+		a, err := g.st.GetApproval(ctx, rows[i].ID)
+		if err != nil || a.Status != domain.ApprovalPending {
+			continue
+		}
+		now := g.nowFn()
+		a.Status = domain.ApprovalRejected
+		a.DecidedAt = &now
+		a.DecidedBy = "system"
+		a.Note = "invalidated: " + reason
+		if err := g.st.UpdateApproval(ctx, a); err != nil {
+			continue
+		}
+		if ch := g.wait[a.ID]; ch != nil {
+			delete(g.wait, a.ID)
+			wake = append(wake, ch)
+		}
+		g.hub.Publish("approval.updated", a)
+		count++
+	}
+	g.mu.Unlock()
+	for _, ch := range wake {
+		select {
+		case ch <- domain.ApprovalRejected:
+		default:
+		}
+	}
+	if count > 0 {
+		g.hub.Publish("metrics.updated", map[string]any{"reason": "approvals.invalidated"})
+	}
+	return count, nil
+}
+
 // Pending returns pending, unexpired approvals. Expired rows are updated first.
 func (g *Gate) Pending(ctx context.Context) ([]domain.Approval, error) {
 	now := g.nowFn()
