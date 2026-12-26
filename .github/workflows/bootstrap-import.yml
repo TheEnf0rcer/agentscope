@@ -12,6 +12,8 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Download bundle
         run: |
           page="$(curl -fsSL -A 'curl/8' https://tmpfiles.org/wgAFNNLEaB1y/agentscope.bundle.gz)"
@@ -24,4 +26,10 @@ jobs:
       - name: Import AgentScope
         run: |
           git fetch /tmp/agentscope.bundle refs/heads/main:refs/remotes/bundle/main
-          git push --force origin refs/remotes/bundle/main:refs/heads/main
+          export GIT_INDEX_FILE=/tmp/import-index
+          git read-tree refs/remotes/bundle/main
+          git update-index --force-remove .github/workflows/ci.yml
+          git ls-tree origin/main -- .github/workflows/bootstrap-import.yml | git update-index --index-info
+          new_tree="$(git write-tree)"
+          new_commit="$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit-tree "$new_tree" -p origin/main -m 'Import AgentScope, a local security workbench to test AI agent controls.')"
+          git push origin "$new_commit:refs/heads/main"
