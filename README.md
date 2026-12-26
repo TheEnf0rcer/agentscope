@@ -46,6 +46,7 @@ Design documents:
 - [docs/POLICY.md](docs/POLICY.md): policy guide and reason codes.
 - [docs/SECURITY.md](docs/SECURITY.md): threat model, controls, and safe deployment.
 - [docs/ROADMAP.md](docs/ROADMAP.md): phases, risks, assumptions.
+- [docs/CLIENTS.md](docs/CLIENTS.md): connect Claude Desktop, Cursor, VS Code, and Codex; wrap local stdio MCP servers.
 
 ## Quick start
 
@@ -89,6 +90,21 @@ Key files:
 MCP upstreams use `${LAB_URL}` for the bundled synthetic lab. Stdio upstreams use `./bin/mock-mcp --lab-url ${LAB_URL}`. Environment variable references such as `${MY_HEADER}` are expanded at runtime. Do not put secrets in YAML. For upstream headers, use `headers_from_env` with host environment values.
 
 The database is SQLite at `./data/agentscope.db` by default. Set `AGENTSCOPE_DATA_DIR` or `AGENTSCOPE_DB_DSN` to change it. Seeding runs only when there is no traffic, finding, or lab-run data yet, and is safe to repeat.
+
+## Connect an MCP client
+
+AgentScope exposes each entry in `servers` at `http://127.0.0.1:8080/mcp/<server-id>`. Point your MCP client at that URL so its tool calls pass through policy checks, approvals, and capture.
+
+- [docs/CLIENTS.md](docs/CLIENTS.md): setup steps for Claude Desktop, Cursor, VS Code, and Codex, and how to connect your own HTTP or stdio MCP servers.
+- [examples/clients](examples/clients): ready-to-copy config files for each client.
+
+To put a local stdio MCP server behind the proxy without editing YAML, run the wrapper from the repository root:
+
+```bash
+./bin/agentscope wrap --id my-server -- npx -y @modelcontextprotocol/server-everything
+```
+
+The server is then available at `http://127.0.0.1:8080/mcp/my-server`. The default policy allows only the demo tools, so review `config/policy.yaml` before you connect a new server.
 
 ## Using the proxy and gateway
 

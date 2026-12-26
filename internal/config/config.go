@@ -448,6 +448,76 @@ func (c *Config) ServerByID(id string) (ServerConfigEntry, bool) {
 	return ServerConfigEntry{}, false
 }
 
+// WrappedStdioServer builds a stdio upstream entry for a local MCP command. When id
+// is empty it is derived from the command name. The entry is not added to the config.
+func (c *Config) WrappedStdioServer(command []string, id, name string) (ServerConfigEntry, error) {
+	if len(command) == 0 || strings.TrimSpace(command[0]) == "" {
+		return ServerConfigEntry{}, errors.New("wrap requires a command after flags")
+	}
+	base := commandBase(command[0])
+	if id == "" {
+		id = deriveServerID(command[0])
+		if id == "" {
+			return ServerConfigEntry{}, fmt.Errorf("cannot derive a server id from %q; pass --id with 2-40 lowercase letters, digits, '_' or '-'", command[0])
+		}
+	} else if !idRe.MatchString(id) {
+		return ServerConfigEntry{}, fmt.Errorf("server id %q must match %s", id, idRe.String())
+	}
+	if _, exists := c.ServerByID(id); exists {
+		return ServerConfigEntry{}, fmt.Errorf("server id %q is already configured; use --id to choose another id", id)
+	}
+	if strings.TrimSpace(name) == "" {
+		name = "Wrapped " + base
+	}
+	return ServerConfigEntry{
+		ID:          id,
+		Name:        name,
+		Description: "Local stdio MCP server wrapped by 'agentscope wrap'.",
+		Transport:   "stdio",
+		Command:     append([]string(nil), command...),
+		Timeout:     c.Upstream.Timeout,
+	}, nil
+}
+
+// commandBase returns the last path element of a command for display and id derivation.
+func commandBase(command string) string {
+	command = strings.TrimSpace(command)
+	base := filepath.Base(command)
+	if base == "." || base == string(filepath.Separator) || base == "" {
+		return command
+	}
+	return base
+}
+
+// deriveServerID converts a command path to a valid server id (2-40 lowercase
+// letters, digits, '_' or '-'), or "" when no valid id can be derived.
+func deriveServerID(command string) string {
+	base := strings.ToLower(commandBase(command))
+	base = strings.TrimSuffix(base, ".exe")
+	var b strings.Builder
+	lastDash := false
+	for _, r := range base {
+		valid := (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r == '-'
+		if !valid {
+			if !lastDash {
+				b.WriteByte('-')
+				lastDash = true
+			}
+			continue
+		}
+		b.WriteRune(r)
+		lastDash = false
+	}
+	id := strings.Trim(b.String(), "-_")
+	if len(id) > 40 {
+		id = strings.TrimRight(id[:40], "-_")
+	}
+	if !idRe.MatchString(id) {
+		return ""
+	}
+	return id
+}
+
 // HTTPToolByID returns a configured HTTP tool entry.
 func (c *Config) HTTPToolByName(name string) (HTTPToolConfig, bool) {
 	for _, t := range c.HTTPTools {

@@ -1,5 +1,6 @@
 // Command agentscope runs the AgentScope server: REST API, WebSocket, MCP inspection
-// proxy, synthetic lab, HTTP tool gateway, and embedded web UI in one process.
+// proxy, synthetic lab, HTTP tool gateway, and embedded web UI in one process. The
+// "wrap" subcommand starts the same server with a local stdio MCP server behind the proxy.
 package main
 
 import (
@@ -32,7 +33,13 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	var err error
+	if len(os.Args) > 1 && os.Args[1] == "wrap" {
+		err = runWrap(os.Args[2:])
+	} else {
+		err = run()
+	}
+	if err != nil {
 		fmt.Fprintln(os.Stderr, "agentscope: "+err.Error())
 		os.Exit(1)
 	}
@@ -42,6 +49,15 @@ func run() error {
 	configPath := flag.String("config", "", "path to agentscope.yaml (default: AGENTSCOPE_CONFIG or ./config/agentscope.yaml)")
 	seedDemo := flag.Bool("seed-demo", false, "seed demo data when the database has no existing activity")
 	showVersion := flag.Bool("version", false, "print version and exit")
+	flag.Usage = func() {
+		out := flag.CommandLine.Output()
+		fmt.Fprintln(out, "Usage:")
+		fmt.Fprintln(out, "  agentscope [flags]")
+		fmt.Fprintln(out, "  agentscope wrap [--config path] [--id id] [--name name] -- <command> [args...]")
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Server flags:")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
 	if *showVersion {
 		fmt.Println("agentscope " + domain.Version)
@@ -57,7 +73,69 @@ func run() error {
 	}
 	logger := newLogger(cfg.Logging.Level)
 	slog.SetDefault(logger)
+	return serve(cfg, logger, "")
+}
 
+type wrapOptions struct {
+	configPath string
+	id         string
+	name       string
+	command    []string
+}
+
+func parseWrapArgs(args []string) (wrapOptions, error) {
+	fs := flag.NewFlagSet("agentscope wrap", flag.ContinueOnError)
+	configPath := fs.String("config", "", "path to agentscope.yaml (default: AGENTSCOPE_CONFIG or ./config/agentscope.yaml)")
+	id := fs.String("id", "", "server id for the wrapped MCP server (default: derived from the command name)")
+	name := fs.String("name", "", "display name for the wrapped MCP server")
+	fs.Usage = func() {
+		out := fs.Output()
+		fmt.Fprintln(out, "Usage: agentscope wrap [--config path] [--id id] [--name name] -- <command> [args...]")
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Start AgentScope with a local stdio MCP server registered behind the MCP proxy.")
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Flags:")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return wrapOptions{}, err
+	}
+	command := fs.Args()
+	if len(command) == 0 || strings.TrimSpace(command[0]) == "" {
+		return wrapOptions{}, errors.New("wrap requires a command after flags, for example: agentscope wrap --id my-server -- npx -y @modelcontextprotocol/server-everything")
+	}
+	return wrapOptions{configPath: *configPath, id: *id, name: *name, command: command}, nil
+}
+
+func runWrap(args []string) error {
+	opts, err := parseWrapArgs(args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	cfg, err := config.Load(opts.configPath)
+	if err != nil {
+		return err
+	}
+	entry, err := cfg.WrappedStdioServer(opts.command, opts.id, opts.name)
+	if err != nil {
+		return err
+	}
+	cfg.Servers = append(cfg.Servers, entry)
+	if err := cfg.Validate(); err != nil {
+		return err
+	}
+	logger := newLogger(cfg.Logging.Level)
+	slog.SetDefault(logger)
+	logger.Info("wrapped stdio MCP server registered", "server_id", entry.ID, "name", entry.Name)
+	return serve(cfg, logger, entry.ID)
+}
+
+// serve runs the AgentScope server with a validated config. When wrappedServerID is set,
+// the server logs the MCP endpoint for the stdio server added by "agentscope wrap".
+func serve(cfg *config.Config, logger *slog.Logger, wrappedServerID string) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -151,6 +229,9 @@ func run() error {
 	logger.Info("agentscope started", "version", domain.Version, "addr", ln.Addr().String(), "url", "http://"+ln.Addr().String(),
 		"lab_url", labURL, "lab_enabled", cfg.Lab.Enabled, "policy_mode", snap.Policy.Mode, "policy_hash", snap.Hash,
 		"storage", "sqlite", "capture_enabled", cfg.Capture.Enabled)
+	if wrappedServerID != "" {
+		logger.Info("wrapped stdio MCP server ready", "server_id", wrappedServerID, "mcp_url", "http://"+ln.Addr().String()+"/mcp/"+wrappedServerID)
+	}
 
 	select {
 	case <-rootCtx.Done():
