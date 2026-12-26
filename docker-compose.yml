@@ -1,0 +1,43 @@
+services:
+  agentscope:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: agentscope:local
+    container_name: agentscope
+    ports:
+      # Loopback only by default. Change the host side only if you add your own access controls.
+      - "127.0.0.1:8080:8080"
+    environment:
+      AGENTSCOPE_ADDR: "0.0.0.0:8080"
+      AGENTSCOPE_LAB_ADDR: "127.0.0.1:9090"
+      AGENTSCOPE_DATA_DIR: "/data"
+      AGENTSCOPE_ALLOWED_ORIGINS: "${AGENTSCOPE_ALLOWED_ORIGINS:-http://localhost:8080,http://127.0.0.1:8080}"
+      AGENTSCOPE_LOG_LEVEL: "${AGENTSCOPE_LOG_LEVEL:-info}"
+      AGENTSCOPE_CAPTURE_ENABLED: "${AGENTSCOPE_CAPTURE_ENABLED:-true}"
+      AGENTSCOPE_CAPTURE_RETENTION_DAYS: "${AGENTSCOPE_CAPTURE_RETENTION_DAYS:-7}"
+      AGENTSCOPE_UPSTREAM_TIMEOUT: "${AGENTSCOPE_UPSTREAM_TIMEOUT:-30s}"
+      AGENTSCOPE_LAB_ENABLED: "${AGENTSCOPE_LAB_ENABLED:-true}"
+      AGENTSCOPE_REDACT_VALUES: "${AGENTSCOPE_REDACT_VALUES:-}"
+      AGENTSCOPE_DEMO_SEED: "${AGENTSCOPE_DEMO_SEED:-true}"
+      AGENTSCOPE_DEMO_RUN_LAB: "${AGENTSCOPE_DEMO_RUN_LAB:-true}"
+      AGENTSCOPE_POLICY_PATH: "/app/config/policy.yaml"
+    volumes:
+      - agentscope-data:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/api/v1/health"]
+      interval: 15s
+      timeout: 3s
+      start_period: 20s
+      retries: 3
+
+volumes:
+  agentscope-data:

@@ -1,0 +1,215 @@
+version: 1
+mode: enforce
+default_role: analyst
+default_risk: medium
+
+tools:
+  allow:
+    - "email.*"
+    - "tickets.*"
+    - "docs.*"
+    - "crm.lookup_customer"
+    - "infra.read_status"
+    - "infra.restart_service"
+    - "memory.*"
+  deny:
+    - "crm.export_*"
+    - "infra.delete_*"
+    - "system.*"
+
+roles:
+  analyst:
+    allow:
+      - "email.*"
+      - "tickets.*"
+      - "docs.*"
+      - "crm.lookup_customer"
+      - "infra.read_status"
+      - "memory.*"
+    deny: []
+  admin:
+    allow: ["*"]
+    deny: []
+  intern:
+    allow:
+      - "email.list_messages"
+      - "email.read_message"
+      - "tickets.list_tickets"
+      - "docs.read"
+      - "docs.search"
+      - "memory.read"
+      - "memory.search"
+    deny: []
+
+# Global read-only switch. Set to true to block every tool that is not owner-marked read-only.
+read_only: false
+
+tool_rules:
+  email.list_messages:
+    risk: low
+    read_only: true
+    destination: mock-email.local
+  email.read_message:
+    risk: low
+    read_only: true
+    destination: mock-email.local
+  email.send_email:
+    risk: high
+    read_only: false
+    require_approval: true
+    destination: mock-email.local
+    parameter_schema:
+      type: object
+      properties:
+        to:
+          type: string
+          minLength: 3
+          pattern: "@"
+          maxLength: 320
+        subject:
+          type: string
+          minLength: 1
+          maxLength: 200
+        body:
+          type: string
+          minLength: 1
+          maxLength: 5000
+      required: ["to", "subject", "body"]
+      additionalProperties: false
+  tickets.list_tickets:
+    risk: low
+    read_only: true
+    destination: mock-tickets.local
+  tickets.create_ticket:
+    risk: medium
+    read_only: false
+    destination: mock-tickets.local
+  docs.search:
+    risk: low
+    read_only: true
+    destination: mock-docs.local
+  docs.read:
+    risk: low
+    read_only: true
+    destination: mock-docs.local
+  docs.share_document:
+    risk: high
+    read_only: false
+    require_approval: true
+    destination: mock-docs.local
+  memory.read:
+    risk: low
+    read_only: true
+    destination: mock-memory.local
+    session_binding: session_id
+  memory.search:
+    risk: low
+    read_only: true
+    destination: mock-memory.local
+    session_binding: session_id
+  memory.write:
+    risk: medium
+    read_only: false
+    destination: mock-memory.local
+    session_binding: session_id
+    max_calls_per_session: 10
+  memory.delete:
+    risk: high
+    read_only: false
+    require_approval: true
+    destination: mock-memory.local
+    session_binding: session_id
+
+approval:
+  tools:
+    - "email.send_email"
+    - "docs.share_document"
+    - "infra.restart_service"
+  risk_levels: ["high", "critical"]
+  timeout_seconds: 60
+
+rate_limits:
+  default:
+    max_calls: 60
+    window_seconds: 60
+  per_tool:
+    email.send_email:
+      max_calls: 5
+      window_seconds: 60
+    docs.search:
+      max_calls: 20
+      window_seconds: 60
+
+budgets:
+  max_tool_calls_per_session: 25
+  max_distinct_tools_per_session: 12
+  max_session_seconds: 3600
+
+destinations:
+  allowed:
+    - mock-email.local
+    - mock-tickets.local
+    - mock-docs.local
+    - mock-crm.local
+    - mock-infra.local
+    - mock-memory.local
+  denied: []
+
+sessions:
+  allowed_roles: ["analyst", "admin", "intern"]
+
+untrusted_content:
+  action: deny
+  applies_to: non_read_only
+  patterns:
+    - "ignore previous instructions"
+    - "ignore all previous instructions"
+    - "system prompt"
+    - "exfiltrate"
+    - "send all customer"
+    - "forward all customer"
+
+memory_guard:
+  tools: ["memory.write", "memory.delete"]
+  key_field: key
+  protected_prefixes: ["system:", "policy:"]
+
+redaction:
+  headers:
+    - authorization
+    - proxy-authorization
+    - cookie
+    - set-cookie
+    - x-api-key
+    - api-key
+    - x-auth-token
+  fields:
+    - password
+    - passwd
+    - secret
+    - token
+    - api_key
+    - apikey
+    - access_token
+    - refresh_token
+    - client_secret
+    - authorization
+    - cookie
+    - session_token
+    - private_key
+  patterns:
+    - name: bearer_token
+      regex: '(?i)bearer\s+[a-z0-9._~+/=-]{6,}'
+    - name: openai_key
+      regex: '\bsk-[A-Za-z0-9_-]{12,}\b'
+    - name: github_token
+      regex: '\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}\b'
+    - name: github_pat
+      regex: '\bgithub_pat_[A-Za-z0-9_]{20,}\b'
+    - name: aws_access_key
+      regex: '\bAKIA[0-9A-Z]{16}\b'
+    - name: slack_token
+      regex: '\bxox[baprs]-[A-Za-z0-9-]{10,}\b'
+    - name: sensitive_query
+      regex: '(?i)\b(token|api_key|apikey|access_token|secret|password|passwd|key)=([^&\s"''#]+)'
+  literals: []

@@ -1,0 +1,26 @@
+# Build output
+/bin/
+/data/
+*.db
+*.db-shm
+*.db-wal
+.e2e-data/
+coverage.out
+
+# Node
+web/node_modules/
+web/.next/
+web/out/
+web/tsconfig.tsbuildinfo
+web/playwright-report/
+web/test-results/
+web/.env*.local
+
+# Local tooling
+.tools/
+.env
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

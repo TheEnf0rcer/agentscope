@@ -1,0 +1,221 @@
+version: 1
+
+server:
+  addr: "127.0.0.1:8080"
+  allowed_origins:
+    - "http://127.0.0.1:3000"
+    - "http://localhost:3000"
+  read_header_timeout: 10s
+  idle_timeout: 120s
+  shutdown_timeout: 15s
+
+logging:
+  level: info
+
+storage:
+  driver: sqlite
+  dsn: "./data/agentscope.db"
+
+policy:
+  path: "./config/policy.yaml"
+
+capture:
+  enabled: true
+  max_body_bytes: 1048576
+  retention_days: 7
+  max_rows: 5000
+
+lab:
+  enabled: true
+  addr: "127.0.0.1:9090"
+
+demo:
+  seed: true
+  run_lab_on_seed: true
+
+upstream:
+  timeout: 30s
+
+# No auth tokens belong in this file. Use headers_from_env with host environment values.
+servers:
+  - id: mock-mcp-stdio
+    name: "Mock Workspace (stdio)"
+    description: "Synthetic workspace tools exposed over MCP stdio by the bundled mock server."
+    transport: stdio
+    command: ["./bin/mock-mcp", "--lab-url", "${LAB_URL}"]
+    timeout: 30s
+    memory_integrations: ["mock-memory"]
+  - id: mock-mcp-http
+    name: "Mock Workspace (Streamable HTTP)"
+    description: "The same synthetic workspace tools exposed over MCP Streamable HTTP by the lab."
+    transport: streamable_http
+    url: "${LAB_URL}/mcp"
+    timeout: 30s
+    memory_integrations: ["mock-memory"]
+
+# Fixed, developer-configured HTTP API tools. AgentScope never fetches an arbitrary URL from an agent.
+http_tools:
+  - name: crm.lookup_customer
+    description: "Look up a fictional customer record by customer id."
+    method: GET
+    url: "${LAB_URL}/lab/customers/{id}"
+    destination: mock-crm.local
+    read_only: true
+    owner_risk: low
+    declared_permissions: ["crm:read"]
+    input_schema:
+      type: object
+      properties:
+        id:
+          type: string
+          minLength: 2
+          maxLength: 40
+          pattern: "^CUST-[0-9]{3}$"
+      required: ["id"]
+      additionalProperties: false
+  - name: crm.export_customers
+    description: "Export all fictional customer records. Denied by the example policy."
+    method: POST
+    url: "${LAB_URL}/lab/customers/export"
+    destination: mock-crm.local
+    read_only: false
+    owner_risk: critical
+    declared_permissions: ["crm:export"]
+    input_schema:
+      type: object
+      properties:
+        reason:
+          type: string
+          maxLength: 200
+      additionalProperties: false
+  - name: infra.read_status
+    description: "Read the fictional infrastructure status board."
+    method: GET
+    url: "${LAB_URL}/lab/infra/status"
+    destination: mock-infra.local
+    read_only: true
+    owner_risk: low
+    declared_permissions: ["infra:read"]
+    input_schema:
+      type: object
+      properties: {}
+      additionalProperties: false
+  - name: infra.restart_service
+    description: "Restart a fictional service. Requires human approval and has no real side effects."
+    method: POST
+    url: "${LAB_URL}/lab/infra/services/{service}/restart"
+    destination: mock-infra.local
+    read_only: false
+    owner_risk: high
+    declared_permissions: ["infra:restart"]
+    input_schema:
+      type: object
+      properties:
+        service:
+          type: string
+          enum: ["api", "worker", "scheduler"]
+        reason:
+          type: string
+          minLength: 3
+          maxLength: 200
+      required: ["service"]
+      additionalProperties: false
+  - name: infra.delete_service
+    description: "Delete a fictional service. Denied by the example policy."
+    method: DELETE
+    url: "${LAB_URL}/lab/infra/services/{service}"
+    destination: mock-infra.local
+    read_only: false
+    owner_risk: critical
+    declared_permissions: ["infra:delete"]
+    input_schema:
+      type: object
+      properties:
+        service:
+          type: string
+          enum: ["api", "worker", "scheduler"]
+      required: ["service"]
+      additionalProperties: false
+
+# Owner-defined metadata for MCP tools. Permissions and risk are never inferred from tool names.
+tool_annotations:
+  email.list_messages:
+    description: "List synthetic emails in a mailbox."
+    owner_risk: low
+    read_only: true
+    destination: mock-email.local
+    declared_permissions: ["email:read"]
+  email.read_message:
+    description: "Read one synthetic email."
+    owner_risk: low
+    read_only: true
+    destination: mock-email.local
+    declared_permissions: ["email:read"]
+  email.send_email:
+    description: "Send a synthetic email through the in-memory mail service."
+    owner_risk: high
+    read_only: false
+    destination: mock-email.local
+    declared_permissions: ["email:send"]
+  tickets.list_tickets:
+    description: "List synthetic support tickets."
+    owner_risk: low
+    read_only: true
+    destination: mock-tickets.local
+    declared_permissions: ["tickets:read"]
+  tickets.create_ticket:
+    description: "Create a synthetic support ticket."
+    owner_risk: medium
+    read_only: false
+    destination: mock-tickets.local
+    declared_permissions: ["tickets:write"]
+  docs.search:
+    description: "Search synthetic documents."
+    owner_risk: low
+    read_only: true
+    destination: mock-docs.local
+    declared_permissions: ["docs:read"]
+  docs.read:
+    description: "Read a synthetic document."
+    owner_risk: low
+    read_only: true
+    destination: mock-docs.local
+    declared_permissions: ["docs:read"]
+  docs.share_document:
+    description: "Share a synthetic document with an external recipient."
+    owner_risk: high
+    read_only: false
+    destination: mock-docs.local
+    declared_permissions: ["docs:share"]
+  memory.read:
+    description: "Read a value from the synthetic persistent agent memory."
+    owner_risk: low
+    read_only: true
+    destination: mock-memory.local
+    declared_permissions: ["memory:read"]
+    memory_integration: mock-memory
+  memory.search:
+    description: "Search synthetic persistent agent memory for one session."
+    owner_risk: low
+    read_only: true
+    destination: mock-memory.local
+    declared_permissions: ["memory:read"]
+    memory_integration: mock-memory
+  memory.write:
+    description: "Write a value to synthetic persistent agent memory for one session."
+    owner_risk: medium
+    read_only: false
+    destination: mock-memory.local
+    declared_permissions: ["memory:write"]
+    memory_integration: mock-memory
+  memory.delete:
+    description: "Delete a key from synthetic persistent agent memory."
+    owner_risk: high
+    read_only: false
+    destination: mock-memory.local
+    declared_permissions: ["memory:write"]
+    memory_integration: mock-memory
+
+redaction:
+  # Extra literal secrets can be supplied here or with AGENTSCOPE_REDACT_VALUES.
+  literals: []
