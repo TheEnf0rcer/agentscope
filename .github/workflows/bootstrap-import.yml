@@ -1,0 +1,27 @@
+name: Bootstrap import
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download bundle
+        run: |
+          page="$(curl -fsSL -A 'curl/8' https://tmpfiles.org/wgAFNNLEaB1y/agentscope.bundle.gz)"
+          signed="$(printf '%s' "$page" | grep -oE 'https://tmpfiles\.org/dl/[^"]+' | head -1)"
+          test -n "$signed"
+          curl -fsSL -A 'curl/8' --retry 5 --retry-delay 5 --retry-all-errors "$signed" -o /tmp/agentscope.bundle.gz
+          echo "27e3966270d676d4fa29f6c676d5cf07f8e5361c918cc6cd58e95478ee3f4c2a  /tmp/agentscope.bundle.gz" | sha256sum -c -
+          gunzip -c /tmp/agentscope.bundle.gz > /tmp/agentscope.bundle
+          echo "a845f3143027343ae82beef2296b387816cb51871b6655976e17aa64e5901127  /tmp/agentscope.bundle" | sha256sum -c -
+      - name: Import AgentScope
+        run: |
+          git fetch /tmp/agentscope.bundle refs/heads/main:refs/remotes/bundle/main
+          git push --force origin refs/remotes/bundle/main:refs/heads/main
