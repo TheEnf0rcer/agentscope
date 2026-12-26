@@ -68,6 +68,7 @@ Persistent work tracker. Updated after every phase.
 - [x] GitHub Actions CI
 - [x] README, threat model, policy guide, API docs final pass
 - [x] Final verification and TASKS.md completion
+- [x] MIT License file (`LICENSE`)
 
 ## Post-implementation review pass
 
@@ -103,4 +104,3 @@ Persistent work tracker. Updated after every phase.
 - Docker Compose could not be executed in this workspace (no Docker daemon). The Docker stages were simulated outside Docker and the runtime layout was tested with read-only app files.
 - Legacy stateful stdio servers shared by several downstream sessions need care; current MCP is stateless.
 - No operator authentication; keep the default loopback bind or add an authenticating reverse proxy.
-- No license file is included yet.

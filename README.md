@@ -201,4 +201,4 @@ See [docs/SECURITY.md](docs/SECURITY.md) for the threat model.
 
 ## License
 
-No license file is included yet. Add one before publishing the repository.
+AgentScope is released under the MIT License. See [LICENSE](LICENSE).
