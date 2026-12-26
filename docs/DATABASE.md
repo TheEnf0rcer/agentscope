@@ -15,6 +15,7 @@ traces (derived) 1---* events
 servers (config, not stored) 1---* tools / resources / prompts
 findings (independent, deduplicated by fingerprint)
 lab_runs 1---* lab_results
+audit_log (independent operator action records)
 ```
 
 `servers` live in configuration and health is kept in memory; inventory rows store `server_id` as a string. This avoids writing secrets from server configuration (for example env-backed auth headers) into the database.
@@ -125,7 +126,7 @@ Indexes: `decisions(traffic_id)`, `decisions(timestamp DESC)`, `decisions(effect
 | `requested_at` | TEXT NOT NULL | RFC3339 UTC |
 | `expires_at` | TEXT NOT NULL | RFC3339 UTC |
 | `decided_at` | TEXT NOT NULL DEFAULT '' | Empty until decided (API omits it) |
-| `decided_by` | TEXT NOT NULL DEFAULT '' | Free-form reviewer label |
+| `decided_by` | TEXT NOT NULL DEFAULT '' | Authenticated operator name (session operator or `X-AgentScope-Operator`); `system` / `expired` for automatic outcomes |
 | `note` | TEXT NOT NULL DEFAULT '' | Reviewer note, bounded |
 
 Indexes: `approvals(status, expires_at)`, `approvals(traffic_id)`.
@@ -219,9 +220,26 @@ Indexes: `findings(severity)`, `findings(status)`, `findings(category)`, `findin
 
 `lab_results`: `id` TEXT PK, `run_id` (references `lab_runs.id`), `test_key`, `name`, `category`, `description`, `expected_behavior`, `observed_behavior`, `status` (`passed` / `failed`), `severity`, `duration_ms`, `evidence` (redacted JSON), `ord` (display order in the run, default 0). Index `lab_results(run_id)`.
 
+### audit_log
+
+Append-only operator audit records. Rows are written for sign-in, sign-out, approval decisions, and policy reloads.
+
+| Column | Type | Notes |
+| --- | --- | --- |
+| `id` | TEXT PK | `aud_` + 12 random bytes hex |
+| `timestamp` | TEXT NOT NULL | RFC3339 UTC |
+| `actor` | TEXT NOT NULL | Operator name from the session or `X-AgentScope-Operator` (default `operator`) |
+| `action` | TEXT NOT NULL | auth.login / auth.logout / approval.approved / approval.rejected / policy.reloaded / policy.reload_failed |
+| `target_type` | TEXT NOT NULL DEFAULT '' | approval / policy / operator |
+| `target_id` | TEXT NOT NULL DEFAULT '' | Approval id, policy source path, or operator name |
+| `summary` | TEXT NOT NULL DEFAULT '' | Human-readable one-line description (bounded to 300 characters) |
+| `details` | TEXT NOT NULL DEFAULT '{}' | JSON object with action-specific fields; error text is bounded |
+
+Indexes: `audit_log(timestamp DESC)`, `audit_log(action)`, `audit_log(actor)`.
+
 ## Retention and pruning
 
-`PruneTraffic(ctx, cutoff, maxRows)` deletes traffic older than `cutoff`, together with its decisions, approvals, and traffic-linked events, using explicit deletes (the schema declares no foreign-key constraints). It also deletes agent-reported events with an empty `traffic_id` that are older than `cutoff`, then trims traffic above `maxRows` newest rows with the same dependent deletes. A cutoff in the past removes nothing by age, so `capture.retention_days: 0` (Unix epoch cutoff) only applies the `max_rows` trim. Lab runs, findings, and inventory are not pruned by the traffic janitor.
+`PruneTraffic(ctx, cutoff, maxRows)` deletes traffic older than `cutoff`, together with its decisions, approvals, and traffic-linked events, using explicit deletes (the schema declares no foreign-key constraints). It also deletes agent-reported events with an empty `traffic_id` that are older than `cutoff`, then trims traffic above `maxRows` newest rows with the same dependent deletes. A cutoff in the past removes nothing by age, so `capture.retention_days: 0` (Unix epoch cutoff) only applies the `max_rows` trim. Lab runs, findings, inventory, and the audit log are not pruned by the traffic janitor.
 
 ## PostgreSQL compatibility
 

@@ -85,6 +85,57 @@ func TestLoadDefaultsAndEnvOverrides(t *testing.T) {
 	}
 }
 
+func TestAuthConfigAndEnvOverrides(t *testing.T) {
+	t.Setenv("AGENTSCOPE_OPERATOR_TOKEN", "")
+	cfg, err := Load(writeTemp(t, minimalConfig))
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !cfg.Auth.Enabled || cfg.Auth.SessionTTL.Std() != 12*time.Hour || cfg.Auth.Token != "" {
+		t.Fatalf("auth defaults = %+v", cfg.Auth)
+	}
+	if got := cfg.OperatorTokenFilePath(); got != filepath.Join("data", "operator.token") {
+		t.Fatalf("default token file = %q", got)
+	}
+	cfg.Storage.DSN = ":memory:"
+	if got := cfg.OperatorTokenFilePath(); got != filepath.Join("data", "operator.token") {
+		t.Fatalf("memory token file = %q", got)
+	}
+	cfg.Storage.DSN = "file:/var/lib/agentscope/agentscope.db?cache=shared"
+	if got := cfg.OperatorTokenFilePath(); got != filepath.Join("/var/lib/agentscope", "operator.token") {
+		t.Fatalf("file URI token file = %q", got)
+	}
+
+	t.Setenv("AGENTSCOPE_AUTH_ENABLED", "false")
+	t.Setenv("AGENTSCOPE_AUTH_TOKEN_FILE", "/tmp/custom-operator.token")
+	t.Setenv("AGENTSCOPE_AUTH_SESSION_TTL", "30m")
+	t.Setenv("AGENTSCOPE_OPERATOR_TOKEN", "test-operator-token")
+	cfg, err = Load(writeTemp(t, minimalConfig))
+	if err != nil {
+		t.Fatalf("Load with env: %v", err)
+	}
+	if cfg.Auth.Enabled || cfg.Auth.TokenFile != "/tmp/custom-operator.token" || cfg.Auth.SessionTTL.Std() != 30*time.Minute || cfg.Auth.Token != "test-operator-token" {
+		t.Fatalf("auth env overrides = %+v", cfg.Auth)
+	}
+	if got := cfg.OperatorTokenFilePath(); got != "/tmp/custom-operator.token" {
+		t.Fatalf("configured token file = %q", got)
+	}
+
+	t.Setenv("AGENTSCOPE_OPERATOR_TOKEN", "short")
+	if _, err := Load(writeTemp(t, minimalConfig)); err == nil || !strings.Contains(err.Error(), "at least 8") {
+		t.Fatalf("short token error = %v", err)
+	}
+	// Token values must not be accepted in YAML.
+	t.Setenv("AGENTSCOPE_OPERATOR_TOKEN", "")
+	bad := minimalConfig + "auth:\n  enabled: true\n  token: secret-value\n"
+	if _, err := Load(writeTemp(t, bad)); err == nil {
+		t.Fatal("expected unknown field error for auth.token in YAML")
+	}
+	if err := func() error { c := Default(); c.Auth.SessionTTL = 0; return c.Validate() }(); err == nil || !strings.Contains(err.Error(), "auth.session_ttl") {
+		t.Fatalf("session ttl validation = %v", err)
+	}
+}
+
 func TestLoadExplicitPathAndRepoConfig(t *testing.T) {
 	for _, p := range []string{"../../config/agentscope.yaml"} {
 		cfg, err := Load(p)

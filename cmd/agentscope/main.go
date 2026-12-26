@@ -19,6 +19,7 @@ import (
 
 	"github.com/TheEnf0rcer/agentscope/internal/api"
 	"github.com/TheEnf0rcer/agentscope/internal/approval"
+	"github.com/TheEnf0rcer/agentscope/internal/auth"
 	"github.com/TheEnf0rcer/agentscope/internal/config"
 	"github.com/TheEnf0rcer/agentscope/internal/domain"
 	"github.com/TheEnf0rcer/agentscope/internal/engine"
@@ -142,6 +143,24 @@ func serve(cfg *config.Config, logger *slog.Logger, wrappedServerID string) erro
 	if cfg.Storage.Driver != "sqlite" {
 		return errors.New("only the sqlite storage driver is shipped")
 	}
+	if cfg.Auth.Enabled {
+		if strings.TrimSpace(cfg.Auth.Token) == "" {
+			tokenPath := cfg.OperatorTokenFilePath()
+			token, created, terr := auth.LoadOrCreateToken(tokenPath)
+			if terr != nil {
+				return fmt.Errorf("operator token: %w", terr)
+			}
+			cfg.Auth.Token = token
+			cfg.Auth.TokenFile = tokenPath
+			if created {
+				logger.Info("generated operator token file", "path", tokenPath)
+			} else {
+				logger.Info("loaded operator token file", "path", tokenPath)
+			}
+		}
+	} else {
+		logger.Warn("operator sign-in is disabled; the dashboard and API are open")
+	}
 	st, err := store.OpenSQLite(cfg.Storage.DSN)
 	if err != nil {
 		return err
@@ -228,7 +247,7 @@ func serve(cfg *config.Config, logger *slog.Logger, wrappedServerID string) erro
 	snap := pol.Snapshot()
 	logger.Info("agentscope started", "version", domain.Version, "addr", ln.Addr().String(), "url", "http://"+ln.Addr().String(),
 		"lab_url", labURL, "lab_enabled", cfg.Lab.Enabled, "policy_mode", snap.Policy.Mode, "policy_hash", snap.Hash,
-		"storage", "sqlite", "capture_enabled", cfg.Capture.Enabled)
+		"storage", "sqlite", "capture_enabled", cfg.Capture.Enabled, "auth_enabled", cfg.Auth.Enabled)
 	if wrappedServerID != "" {
 		logger.Info("wrapped stdio MCP server ready", "server_id", wrappedServerID, "mcp_url", "http://"+ln.Addr().String()+"/mcp/"+wrappedServerID)
 	}

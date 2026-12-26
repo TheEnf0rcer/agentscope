@@ -1,6 +1,9 @@
 import type {
   Approval,
   ApprovalListResponse,
+  AuditListResponse,
+  AuthSession,
+  AuthStatus,
   DashboardData,
   DecisionListResponse,
   EvalRequest,
@@ -91,6 +94,10 @@ export async function apiFetch<T>(path: string, init?: RequestInit & { params?: 
   }
 
   if (!response.ok) {
+    if (response.status === 401 && typeof window !== "undefined" && !path.startsWith("/api/v1/auth/")) {
+      // The operator session expired or was cleared; the shell returns to sign-in.
+      window.dispatchEvent(new Event("agentscope:unauthorized"));
+    }
     let code = "request_failed";
     let message = `Request failed with HTTP ${response.status}`;
     let details: Record<string, unknown> | undefined;
@@ -126,6 +133,21 @@ export function errorMessage(err: unknown): string {
 }
 
 export const api = {
+  authStatus(signal?: AbortSignal): Promise<AuthStatus> {
+    return apiFetch<AuthStatus>("/api/v1/auth/status", { signal });
+  },
+  login(token: string, operator: string): Promise<AuthSession> {
+    return apiFetch<AuthSession>("/api/v1/auth/login", { method: "POST", body: JSON.stringify({ token, operator }) });
+  },
+  logout(): Promise<AuthSession> {
+    return apiFetch<AuthSession>("/api/v1/auth/logout", { method: "POST" });
+  },
+  audit(
+    params: { action?: string; actor?: string; limit?: number; offset?: number } = {},
+    signal?: AbortSignal,
+  ): Promise<AuditListResponse> {
+    return apiFetch<AuditListResponse>("/api/v1/audit", { params: params as Record<string, string | number | undefined>, signal });
+  },
   dashboard(signal?: AbortSignal): Promise<DashboardData> {
     return apiFetch<DashboardData>("/api/v1/dashboard", { signal });
   },
@@ -163,9 +185,10 @@ export const api = {
     return apiFetch<ApprovalListResponse>("/api/v1/approvals", { params: { status, limit }, signal });
   },
   decideApproval(id: string, decision: "approved" | "rejected", note?: string): Promise<Approval> {
+    // The backend fills decided_by from the signed-in operator; it is recorded in the audit log.
     return apiFetch<Approval>(`/api/v1/approvals/${encodeURIComponent(id)}/decision`, {
       method: "POST",
-      body: JSON.stringify({ decision, decided_by: "operator", note: note ?? "" }),
+      body: JSON.stringify({ decision, note: note ?? "" }),
     });
   },
   findings(params: FindingQuery, signal?: AbortSignal): Promise<FindingsResponse> {

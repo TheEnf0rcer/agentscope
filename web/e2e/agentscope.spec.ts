@@ -2,6 +2,13 @@ import fs from "node:fs/promises";
 import { expect, test, type Page } from "@playwright/test";
 
 const SEEDED_FINDING = "Untrusted email content reached an outbound tool";
+const E2E_TOKEN = "e2e-operator-token";
+const E2E_OPERATOR = "E2E Operator";
+
+async function signInViaApi(page: Page, operator = E2E_OPERATOR): Promise<void> {
+  const response = await page.request.post("/api/v1/auth/login", { data: { token: E2E_TOKEN, operator } });
+  expect(response.status()).toBe(200);
+}
 
 function trackPageErrors(page: Page): string[] {
   const errors: string[] = [];
@@ -17,6 +24,40 @@ function trackPageErrors(page: Page): string[] {
 }
 
 test.describe("AgentScope workbench", () => {
+  test.beforeEach(async ({ context, page }) => {
+    await context.clearCookies();
+    await signInViaApi(page);
+  });
+
+  test("operator sign-in protects the workbench and sign out ends the session", async ({ page, context }) => {
+    const errors = trackPageErrors(page);
+    await context.clearCookies();
+    await page.goto("/");
+    await expect(page.getByRole("heading", { name: "Operator sign-in" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Security control room" })).toHaveCount(0);
+
+    // A wrong token shows an error and keeps the dashboard closed.
+    await page.getByLabel("Operator token").fill("wrong-operator-token");
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("alert").filter({ hasText: /not valid/i })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Security control room" })).toHaveCount(0);
+
+    // The right token with an operator name opens the workbench and shows who is signed in.
+    await page.getByLabel("Operator token").fill(E2E_TOKEN);
+    await page.getByLabel("Operator name (optional)").fill(E2E_OPERATOR);
+    await page.getByRole("button", { name: "Sign in" }).click();
+    await expect(page.getByRole("heading", { name: "Security control room" })).toBeVisible();
+    await expect(page.getByText(E2E_OPERATOR).first()).toBeVisible();
+
+    // Sign out returns to the sign-in screen, and deep links need sign-in again.
+    await page.getByRole("button", { name: "Sign out" }).first().click();
+    await expect(page.getByRole("heading", { name: "Operator sign-in" })).toBeVisible();
+    await page.goto("/audit");
+    await expect(page.getByRole("heading", { name: "Operator sign-in" })).toBeVisible();
+
+    expect(errors).toEqual([]);
+  });
+
   test("dashboard shows seeded metrics and approves the deferred call", async ({ page }) => {
     const errors = trackPageErrors(page);
     await page.goto("/");
@@ -35,6 +76,15 @@ test.describe("AgentScope workbench", () => {
     await approve.click();
     expect((await decideResponse).status()).toBe(200);
     await expect(page.getByText("No calls waiting for review")).toBeVisible();
+
+    // The approval decision is recorded in the audit log with the signed-in operator.
+    await page.goto("/audit");
+    await expect(page.getByRole("heading", { name: "Audit log" })).toBeVisible();
+    await page.getByRole("button", { name: "Approved calls" }).click();
+    const approvedRow = page.locator('tr[aria-label^="Audit entry approval.approved"]').first();
+    await expect(approvedRow).toBeVisible();
+    await expect(approvedRow).toContainText(E2E_OPERATOR);
+    await expect(approvedRow).toContainText("email.send_email");
 
     expect(errors).toEqual([]);
   });
@@ -158,6 +208,14 @@ test.describe("AgentScope workbench", () => {
     await page.getByRole("button", { name: "Reload policy" }).click();
     expect((await reloadResponse).status()).toBe(200);
     await expect(page.getByText("Policy active")).toBeVisible();
+
+    // The policy reload is recorded in the audit log with the signed-in operator.
+    await page.goto("/audit");
+    await page.getByRole("button", { name: "Policy reloads" }).click();
+    const reloadRow = page.locator('tr[aria-label^="Audit entry policy.reloaded"]').first();
+    await expect(reloadRow).toBeVisible();
+    await expect(reloadRow).toContainText(E2E_OPERATOR);
+    await expect(reloadRow).toContainText(/policy\.yaml/);
 
     expect(errors).toEqual([]);
   });

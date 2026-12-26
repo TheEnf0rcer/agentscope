@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/TheEnf0rcer/agentscope/internal/approval"
+	"github.com/TheEnf0rcer/agentscope/internal/auth"
 	"github.com/TheEnf0rcer/agentscope/internal/config"
 	"github.com/TheEnf0rcer/agentscope/internal/domain"
 	"github.com/TheEnf0rcer/agentscope/internal/engine"
@@ -31,6 +32,8 @@ import (
 	"github.com/TheEnf0rcer/agentscope/internal/tracing"
 	"github.com/coder/websocket"
 )
+
+const testOperatorToken = "test-operator-token"
 
 // TestStdioHelperProcess is not a real test: when GO_WANT_AGENTSCOPE_HELPER=1 it acts as a
 // tiny JSON-RPC stdio MCP upstream for the proxy tests.
@@ -266,6 +269,9 @@ func newTestAppWith(t *testing.T, mutate func(cfg *config.Config)) *testApp {
 	cfg.Demo.Seed = false
 	cfg.Lab.Enabled = false
 	cfg.Policy.Path = policyPath
+	cfg.Auth.Enabled = true
+	cfg.Auth.Token = testOperatorToken
+	cfg.Auth.SessionTTL = config.Duration(time.Hour)
 	cfg.Servers = []config.ServerConfigEntry{
 		{
 			ID: "test-stdio", Name: "Test Stdio", Transport: "stdio",
@@ -350,7 +356,18 @@ type httpResult struct {
 	Body   []byte
 }
 
+// do sends a request with the test bearer token. Use doNoAuth for unauthenticated calls.
 func (a *testApp) do(t *testing.T, method, path string, body []byte, headers map[string]string) httpResult {
+	t.Helper()
+	return a.doWithAuth(t, method, path, body, headers, "Bearer "+testOperatorToken)
+}
+
+func (a *testApp) doNoAuth(t *testing.T, method, path string, body []byte, headers map[string]string) httpResult {
+	t.Helper()
+	return a.doWithAuth(t, method, path, body, headers, "")
+}
+
+func (a *testApp) doWithAuth(t *testing.T, method, path string, body []byte, headers map[string]string, authHeader string) httpResult {
 	t.Helper()
 	var rdr io.Reader
 	if body != nil {
@@ -359,6 +376,9 @@ func (a *testApp) do(t *testing.T, method, path string, body []byte, headers map
 	req, err := http.NewRequest(method, a.url+path, rdr)
 	if err != nil {
 		t.Fatalf("new request: %v", err)
+	}
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
@@ -856,7 +876,7 @@ func TestApprovalFlows(t *testing.T) {
 	if apr.ToolName != "email.send_email" || apr.Status != domain.ApprovalPending || apr.Risk != domain.RiskHigh {
 		t.Fatalf("approval = %+v", apr)
 	}
-	dec := a.json(t, http.MethodPost, "/api/v1/approvals/"+apr.ID+"/decision", map[string]any{"decision": "approved", "decided_by": "reviewer", "note": "looks fine"}, nil)
+	dec := a.json(t, http.MethodPost, "/api/v1/approvals/"+apr.ID+"/decision", map[string]any{"decision": "approved", "note": "looks fine"}, map[string]string{"X-AgentScope-Operator": "reviewer"})
 	if dec.Status != 200 {
 		t.Fatalf("approve decision status=%d body=%s", dec.Status, dec.Body)
 	}
@@ -912,7 +932,7 @@ func TestApprovalFlows(t *testing.T) {
 		rejectRes <- callOut{res, err}
 	}()
 	apr2 := a.waitApproval(t, "sess-reject")
-	dec2 := a.json(t, http.MethodPost, "/api/v1/approvals/"+apr2.ID+"/decision", map[string]any{"decision": "rejected", "decided_by": "reviewer"}, nil)
+	dec2 := a.json(t, http.MethodPost, "/api/v1/approvals/"+apr2.ID+"/decision", map[string]any{"decision": "rejected"}, map[string]string{"X-AgentScope-Operator": "reviewer"})
 	if dec2.Status != 200 || decodeJSON(t, dec2.Body)["status"] != domain.ApprovalRejected {
 		t.Fatalf("reject decision = %d %s", dec2.Status, dec2.Body)
 	}
@@ -1364,7 +1384,7 @@ func TestRESTEventsTracesFindingsLabAndWebSocket(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(a.url, "http") + "/api/v1/ws"
 	dialCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(dialCtx, wsURL, nil)
+	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer " + testOperatorToken}}})
 	if err != nil {
 		t.Fatalf("ws dial: %v", err)
 	}
@@ -1403,7 +1423,7 @@ func TestRESTEventsTracesFindingsLabAndWebSocket(t *testing.T) {
 		t.Fatal("websocket did not receive event.created")
 	}
 	// Foreign origin is rejected before the upgrade.
-	_, badResp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"http://evil.example"}}})
+	_, badResp, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Origin": {"http://evil.example"}, "Authorization": {"Bearer " + testOperatorToken}}})
 	if err == nil {
 		t.Fatal("websocket dial with foreign origin succeeded")
 	}
@@ -1441,5 +1461,333 @@ func TestRESTEventsTracesFindingsLabAndWebSocket(t *testing.T) {
 	genID := a.do(t, http.MethodGet, "/api/v1/health", nil, map[string]string{"X-Request-Id": "bad id with spaces"})
 	if genID.Header.Get("X-Request-Id") == "" || genID.Header.Get("X-Request-Id") == "bad id with spaces" {
 		t.Fatalf("generated request id = %q", genID.Header.Get("X-Request-Id"))
+	}
+}
+
+func testJSONBody(t *testing.T, v any) []byte {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return b
+}
+
+// login signs in with the test operator token and returns the session cookie.
+func (a *testApp) login(t *testing.T, operator string) *http.Cookie {
+	t.Helper()
+	res := a.doNoAuth(t, http.MethodPost, "/api/v1/auth/login",
+		testJSONBody(t, map[string]any{"token": testOperatorToken, "operator": operator}),
+		map[string]string{"Content-Type": "application/json"})
+	if res.Status != http.StatusOK {
+		t.Fatalf("login status=%d body=%s", res.Status, res.Body)
+	}
+	for _, c := range (&http.Response{Header: res.Header}).Cookies() {
+		if c.Name == auth.CookieName {
+			return c
+		}
+	}
+	t.Fatalf("login set no %s cookie: %v", auth.CookieName, res.Header.Values("Set-Cookie"))
+	return nil
+}
+
+func cookieHeaders(c *http.Cookie) map[string]string {
+	return map[string]string{"Cookie": c.Name + "=" + c.Value}
+}
+
+func TestOperatorAuthGateAndSession(t *testing.T) {
+	a := newTestApp(t)
+
+	// Public routes stay reachable without credentials.
+	if r := a.doNoAuth(t, http.MethodGet, "/api/v1/health", nil, nil); r.Status != 200 {
+		t.Fatalf("health without auth = %d", r.Status)
+	}
+	if r := a.doNoAuth(t, http.MethodGet, "/", nil, nil); r.Status != 200 {
+		t.Fatalf("static UI without auth = %d", r.Status)
+	}
+	if r := a.doNoAuth(t, http.MethodGet, "/mcp/unknown", nil, nil); r.Status != http.StatusNotFound {
+		t.Fatalf("mcp unknown without auth = %d, want 404", r.Status)
+	}
+
+	// Operator dashboard API requires sign-in or token.
+	for _, path := range []string{"/api/v1/dashboard", "/api/v1/traffic", "/api/v1/policy", "/api/v1/approvals", "/api/v1/audit", "/api/v1/inventory", "/api/v1/lab"} {
+		r := a.doNoAuth(t, http.MethodGet, path, nil, nil)
+		if r.Status != http.StatusUnauthorized {
+			t.Fatalf("%s without auth = %d", path, r.Status)
+		}
+		if r.Header.Get("WWW-Authenticate") == "" {
+			t.Fatalf("%s 401 missing WWW-Authenticate", path)
+		}
+		if decodeJSON(t, r.Body)["error"].(map[string]any)["code"] != "unauthorized" {
+			t.Fatalf("%s 401 body = %s", path, r.Body)
+		}
+	}
+	if r := a.doNoAuth(t, http.MethodPost, "/api/v1/policy/reload", nil, nil); r.Status != http.StatusUnauthorized {
+		t.Fatalf("reload without auth = %d", r.Status)
+	}
+
+	status := a.doNoAuth(t, http.MethodGet, "/api/v1/auth/status", nil, nil)
+	if status.Status != 200 || decodeJSON(t, status.Body)["auth_required"] != true || decodeJSON(t, status.Body)["authenticated"] != false {
+		t.Fatalf("status without auth = %d %s", status.Status, status.Body)
+	}
+	bad := a.doNoAuth(t, http.MethodPost, "/api/v1/auth/login",
+		testJSONBody(t, map[string]any{"token": "wrong-operator-token"}), map[string]string{"Content-Type": "application/json"})
+	if bad.Status != http.StatusUnauthorized || decodeJSON(t, bad.Body)["error"].(map[string]any)["code"] != "invalid_token" {
+		t.Fatalf("wrong token login = %d %s", bad.Status, bad.Body)
+	}
+	empty := a.doNoAuth(t, http.MethodPost, "/api/v1/auth/login",
+		testJSONBody(t, map[string]any{"token": ""}), map[string]string{"Content-Type": "application/json"})
+	if empty.Status != http.StatusBadRequest {
+		t.Fatalf("empty token login = %d %s", empty.Status, empty.Body)
+	}
+
+	// Bearer token works for operators and scripts; a wrong bearer token is rejected.
+	if r := a.doWithAuth(t, http.MethodGet, "/api/v1/dashboard", nil, nil, "Bearer wrong-operator-token"); r.Status != http.StatusUnauthorized {
+		t.Fatalf("wrong bearer = %d", r.Status)
+	}
+	if r := a.doWithAuth(t, http.MethodGet, "/api/v1/dashboard", nil, nil, "Bearer "+testOperatorToken); r.Status != 200 {
+		t.Fatalf("valid bearer = %d", r.Status)
+	}
+
+	// Sign-in sets an HttpOnly, SameSite=Strict session cookie.
+	alice := a.login(t, "Alice")
+	if !alice.HttpOnly || alice.SameSite != http.SameSiteStrictMode || alice.Path != "/" || alice.MaxAge <= 0 {
+		t.Fatalf("session cookie flags: %+v", alice)
+	}
+	cookies := cookieHeaders(alice)
+	st2 := a.doNoAuth(t, http.MethodGet, "/api/v1/auth/status", nil, cookies)
+	if decodeJSON(t, st2.Body)["authenticated"] != true || decodeJSON(t, st2.Body)["operator"] != "Alice" {
+		t.Fatalf("status with cookie = %d %s", st2.Status, st2.Body)
+	}
+	if r := a.doNoAuth(t, http.MethodGet, "/api/v1/dashboard", nil, cookies); r.Status != 200 {
+		t.Fatalf("dashboard with cookie = %d %s", r.Status, r.Body)
+	}
+	if r := a.doNoAuth(t, http.MethodGet, "/api/v1/dashboard", nil, map[string]string{"Cookie": alice.Name + "=" + alice.Value + "x"}); r.Status != http.StatusUnauthorized {
+		t.Fatalf("tampered cookie = %d", r.Status)
+	}
+
+	// WebSocket accepts the session cookie and rejects anonymous clients.
+	wsURL := "ws" + strings.TrimPrefix(a.url, "http") + "/api/v1/ws"
+	dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, resp, err := websocket.Dial(dialCtx, wsURL, nil); err == nil || resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("anonymous ws dial = err %v resp %+v", err, resp)
+	}
+	conn, _, err := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"Cookie": {alice.Name + "=" + alice.Value}}})
+	if err != nil {
+		t.Fatalf("ws dial with session cookie: %v", err)
+	}
+	_, data, err := conn.Read(dialCtx)
+	conn.CloseNow()
+	if err != nil || !strings.Contains(string(data), `"hello"`) {
+		t.Fatalf("ws hello with cookie = %q err=%v", data, err)
+	}
+
+	// Sign-out clears the cookie and is audited.
+	out := a.doNoAuth(t, http.MethodPost, "/api/v1/auth/logout", nil, cookies)
+	if out.Status != 200 || decodeJSON(t, out.Body)["authenticated"] != false {
+		t.Fatalf("logout = %d %s", out.Status, out.Body)
+	}
+	cleared := false
+	for _, sc := range out.Header.Values("Set-Cookie") {
+		if strings.Contains(sc, auth.CookieName+"=;") && strings.Contains(sc, "Max-Age=0") {
+			cleared = true
+		}
+	}
+	if !cleared {
+		t.Fatalf("logout did not clear cookie: %v", out.Header.Values("Set-Cookie"))
+	}
+	audits, err := a.st.ListAuditEntries(context.Background(), domain.AuditFilter{Limit: 10})
+	if err != nil {
+		t.Fatalf("list audit: %v", err)
+	}
+	sawLogin, sawLogout := false, false
+	for _, e := range audits {
+		if e.Action == domain.AuditLogin && e.Actor == "Alice" {
+			sawLogin = true
+		}
+		if e.Action == domain.AuditLogout && e.Actor == "Alice" {
+			sawLogout = true
+		}
+	}
+	if !sawLogin || !sawLogout {
+		t.Fatalf("audit login/logout missing: %+v", audits)
+	}
+}
+
+func TestAuthDisabledMode(t *testing.T) {
+	a := newTestAppWith(t, func(cfg *config.Config) {
+		cfg.Auth.Enabled = false
+		cfg.Auth.Token = ""
+	})
+	if r := a.doNoAuth(t, http.MethodGet, "/api/v1/dashboard", nil, nil); r.Status != 200 {
+		t.Fatalf("dashboard with auth disabled = %d %s", r.Status, r.Body)
+	}
+	status := a.doNoAuth(t, http.MethodGet, "/api/v1/auth/status", nil, nil)
+	st := decodeJSON(t, status.Body)
+	if status.Status != 200 || st["auth_required"] != false || st["authenticated"] != true {
+		t.Fatalf("status with auth disabled = %s", status.Body)
+	}
+	login := a.doNoAuth(t, http.MethodPost, "/api/v1/auth/login", testJSONBody(t, map[string]any{"token": "anything"}), map[string]string{"Content-Type": "application/json"})
+	if login.Status != http.StatusBadRequest || decodeJSON(t, login.Body)["error"].(map[string]any)["code"] != "auth_disabled" {
+		t.Fatalf("login with auth disabled = %d %s", login.Status, login.Body)
+	}
+}
+
+func TestAuditLogRecordsApprovalsAndPolicyChanges(t *testing.T) {
+	a := newTestApp(t)
+	alice := a.login(t, "Alice")
+	bob := a.login(t, "Bob")
+	aliceCookies := cookieHeaders(alice)
+	bobCookies := cookieHeaders(bob)
+
+	type callOut struct {
+		res httpResult
+		err error
+	}
+	// Alice approves one call. A decided_by value in the body must not override the session identity.
+	approveCh := make(chan callOut, 1)
+	go func() {
+		res, err := a.rawCallTool("test-http", "sess-audit-approve", "email.send_email",
+			map[string]any{"to": "ada@example.invalid", "subject": "Audit", "body": "All good."})
+		approveCh <- callOut{res, err}
+	}()
+	apr := a.waitApproval(t, "sess-audit-approve")
+	dec := a.json(t, http.MethodPost, "/api/v1/approvals/"+apr.ID+"/decision",
+		map[string]any{"decision": "approved", "decided_by": "spoofed-name", "note": "audit ok"}, aliceCookies)
+	if dec.Status != 200 {
+		t.Fatalf("approve decision = %d %s", dec.Status, dec.Body)
+	}
+	if dm := decodeJSON(t, dec.Body); dm["decided_by"] != "Alice" {
+		t.Fatalf("decided_by = %v, want Alice", dm["decided_by"])
+	}
+	<-approveCh
+
+	// Bob rejects a second call.
+	rejectCh := make(chan callOut, 1)
+	go func() {
+		res, err := a.rawCallTool("test-http", "sess-audit-reject", "email.send_email",
+			map[string]any{"to": "ada@example.invalid", "subject": "Audit", "body": "No."})
+		rejectCh <- callOut{res, err}
+	}()
+	apr2 := a.waitApproval(t, "sess-audit-reject")
+	dec2 := a.json(t, http.MethodPost, "/api/v1/approvals/"+apr2.ID+"/decision",
+		map[string]any{"decision": "rejected"}, bobCookies)
+	if dec2.Status != 200 {
+		t.Fatalf("reject decision = %d %s", dec2.Status, dec2.Body)
+	}
+	if dm := decodeJSON(t, dec2.Body); dm["decided_by"] != "Bob" {
+		t.Fatalf("decided_by = %v, want Bob", dm["decided_by"])
+	}
+	<-rejectCh
+
+	// Bob reloads the policy.
+	reload := a.doNoAuth(t, http.MethodPost, "/api/v1/policy/reload", nil, bobCookies)
+	if reload.Status != 200 {
+		t.Fatalf("policy reload = %d %s", reload.Status, reload.Body)
+	}
+
+	// The audit API lists newest first with filters and totals.
+	list := a.do(t, http.MethodGet, "/api/v1/audit?limit=50", nil, nil)
+	if list.Status != 200 {
+		t.Fatalf("audit list = %d %s", list.Status, list.Body)
+	}
+	lm := decodeJSON(t, list.Body)
+	items := lm["items"].([]any)
+	if int(lm["total"].(float64)) < 3 || len(items) < 3 {
+		t.Fatalf("audit total=%v items=%d", lm["total"], len(items))
+	}
+	latest := map[string]map[string]any{}
+	for _, it := range items {
+		m := it.(map[string]any)
+		action := m["action"].(string)
+		if _, ok := latest[action]; !ok {
+			latest[action] = m
+		}
+	}
+	approved := latest[domain.AuditApprovalApproved]
+	if approved == nil || approved["actor"] != "Alice" || approved["target_id"] != apr.ID || approved["target_type"] != "approval" {
+		t.Fatalf("approved audit = %v", approved)
+	}
+	apd := approved["details"].(map[string]any)
+	if apd["approval_id"] != apr.ID || apd["tool_name"] != "email.send_email" || apd["decision"] != "approved" || apd["note"] != "audit ok" || apd["traffic_id"] != apr.TrafficID {
+		t.Fatalf("approved audit details = %v", apd)
+	}
+	rejected := latest[domain.AuditApprovalRejected]
+	if rejected == nil || rejected["actor"] != "Bob" || rejected["target_id"] != apr2.ID {
+		t.Fatalf("rejected audit = %v", rejected)
+	}
+	if rd := rejected["details"].(map[string]any); rd["decision"] != "rejected" || rd["approval_id"] != apr2.ID {
+		t.Fatalf("rejected audit details = %v", rd)
+	}
+	reloaded := latest[domain.AuditPolicyReloaded]
+	if reloaded == nil || reloaded["actor"] != "Bob" || reloaded["target_id"] != a.policyPath {
+		t.Fatalf("policy audit = %v", reloaded)
+	}
+	if pd := reloaded["details"].(map[string]any); pd["source_path"] != a.policyPath || pd["previous_hash"] == "" || pd["new_hash"] == "" || pd["mode"] != "enforce" {
+		t.Fatalf("policy audit details = %v", pd)
+	}
+
+	// Action and actor filters.
+	f1 := a.do(t, http.MethodGet, "/api/v1/audit?action=approval.approved", nil, nil)
+	fm := decodeJSON(t, f1.Body)
+	if f1.Status != 200 || len(fm["items"].([]any)) != 1 || fm["items"].([]any)[0].(map[string]any)["actor"] != "Alice" {
+		t.Fatalf("action filter = %d %s", f1.Status, f1.Body)
+	}
+	f2 := a.do(t, http.MethodGet, "/api/v1/audit?actor=Bob", nil, nil)
+	bobList := decodeJSON(t, f2.Body)
+	bobActions := map[string]bool{}
+	for _, it := range bobList["items"].([]any) {
+		m := it.(map[string]any)
+		if m["actor"] != "Bob" {
+			t.Fatalf("actor filter returned %v", m)
+		}
+		bobActions[m["action"].(string)] = true
+	}
+	if !bobActions[domain.AuditLogin] || !bobActions[domain.AuditApprovalRejected] || !bobActions[domain.AuditPolicyReloaded] {
+		t.Fatalf("actor filter actions = %v", bobActions)
+	}
+	if r := a.do(t, http.MethodGet, "/api/v1/audit?action=not.a.real.action", nil, nil); r.Status != http.StatusBadRequest {
+		t.Fatalf("bad action filter = %d", r.Status)
+	}
+	if r := a.do(t, http.MethodGet, "/api/v1/audit?limit=0", nil, nil); r.Status != http.StatusBadRequest {
+		t.Fatalf("bad limit = %d", r.Status)
+	}
+	page := a.do(t, http.MethodGet, "/api/v1/audit?limit=1&offset=1", nil, nil)
+	if pm := decodeJSON(t, page.Body); page.Status != 200 || len(pm["items"].([]any)) != 1 || pm["limit"].(float64) != 1 || pm["offset"].(float64) != 1 {
+		t.Fatalf("audit pagination = %d %s", page.Status, page.Body)
+	}
+
+	// A failed reload is audited and keeps the previous policy active.
+	original, err := os.ReadFile(a.policyPath)
+	if err != nil {
+		t.Fatalf("read policy: %v", err)
+	}
+	if err := os.WriteFile(a.policyPath, []byte("version: [\n"), 0o600); err != nil {
+		t.Fatalf("write invalid policy: %v", err)
+	}
+	failed := a.doWithAuth(t, http.MethodPost, "/api/v1/policy/reload", nil,
+		map[string]string{"X-AgentScope-Operator": "Carol"}, "Bearer "+testOperatorToken)
+	if failed.Status != http.StatusBadRequest || decodeJSON(t, failed.Body)["error"].(map[string]any)["code"] != "policy_invalid" {
+		t.Fatalf("failed reload = %d %s", failed.Status, failed.Body)
+	}
+	if err := os.WriteFile(a.policyPath, original, 0o600); err != nil {
+		t.Fatalf("restore policy: %v", err)
+	}
+	failedList := a.do(t, http.MethodGet, "/api/v1/audit?action=policy.reload_failed", nil, nil)
+	ft := decodeJSON(t, failedList.Body)
+	if failedList.Status != 200 || len(ft["items"].([]any)) != 1 {
+		t.Fatalf("failed reload audit = %d %s", failedList.Status, failedList.Body)
+	}
+	fe := ft["items"].([]any)[0].(map[string]any)
+	if fe["actor"] != "Carol" || fe["target_id"] != a.policyPath {
+		t.Fatalf("failed reload audit entry = %v", fe)
+	}
+	if fd := fe["details"].(map[string]any); fd["source_path"] != a.policyPath || fd["error"] == "" || fd["previous_hash"] == "" {
+		t.Fatalf("failed reload audit details = %v", fd)
+	}
+	pol := a.do(t, http.MethodGet, "/api/v1/policy", nil, nil)
+	if pol.Status != 200 || decodeJSON(t, pol.Body)["mode"] != "enforce" {
+		t.Fatalf("policy after failed reload = %d %s", pol.Status, pol.Body)
 	}
 }

@@ -15,8 +15,10 @@ fi
 
 rm -rf .e2e-data
 mkdir -p .e2e-data
+# The fixed operator token below is for this isolated E2E server only (.e2e-data, ports 3100/9191).
 exec env \
   AGENTSCOPE_ADDR=127.0.0.1:3100 \
+  AGENTSCOPE_OPERATOR_TOKEN=e2e-operator-token \
   AGENTSCOPE_LAB_ADDR=127.0.0.1:9191 \
   AGENTSCOPE_DATA_DIR="$PWD/.e2e-data" \
   AGENTSCOPE_ALLOWED_ORIGINS="http://127.0.0.1:3100,http://localhost:3100" \

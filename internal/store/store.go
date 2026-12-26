@@ -75,6 +75,10 @@ type Store interface {
 	LatestLabRun(context.Context) (*domain.LabRun, []domain.LabResult, error)
 	ListLabRuns(context.Context, int) ([]domain.LabRun, error)
 
+	CreateAuditEntry(context.Context, *domain.AuditEntry) error
+	ListAuditEntries(context.Context, domain.AuditFilter) ([]domain.AuditEntry, error)
+	CountAuditEntries(context.Context, domain.AuditFilter) (int, error)
+
 	DashboardCounts(context.Context, time.Time) (domain.DashboardCounts, error)
 	TrafficSince(context.Context, time.Time) ([]domain.Traffic, error)
 	DecisionsSince(context.Context, time.Time) ([]domain.Decision, error)

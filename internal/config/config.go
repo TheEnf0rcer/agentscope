@@ -53,6 +53,7 @@ type Config struct {
 	Server          ServerConfig              `yaml:"server"`
 	Logging         LoggingConfig             `yaml:"logging"`
 	Storage         StorageConfig             `yaml:"storage"`
+	Auth            AuthConfig                `yaml:"auth"`
 	Policy          PolicyConfig              `yaml:"policy"`
 	Capture         CaptureConfig             `yaml:"capture"`
 	Lab             LabConfig                 `yaml:"lab"`
@@ -83,6 +84,16 @@ type LoggingConfig struct {
 type StorageConfig struct {
 	Driver string `yaml:"driver"`
 	DSN    string `yaml:"dsn"`
+}
+
+// AuthConfig controls local operator sign-in. Token values are never read from YAML:
+// set AGENTSCOPE_OPERATOR_TOKEN or use token_file.
+type AuthConfig struct {
+	Enabled    bool     `yaml:"enabled"`
+	TokenFile  string   `yaml:"token_file"`
+	SessionTTL Duration `yaml:"session_ttl"`
+	// Token is resolved at startup from AGENTSCOPE_OPERATOR_TOKEN or the token file.
+	Token string `yaml:"-"`
 }
 
 // PolicyConfig points to the YAML policy.
@@ -174,6 +185,7 @@ func Default() *Config {
 		},
 		Logging:  LoggingConfig{Level: "info"},
 		Storage:  StorageConfig{Driver: "sqlite", DSN: "./data/agentscope.db"},
+		Auth:     AuthConfig{Enabled: true, SessionTTL: Duration(12 * time.Hour)},
 		Policy:   PolicyConfig{Path: "./config/policy.yaml"},
 		Capture:  CaptureConfig{Enabled: true, MaxBodyBytes: 1 << 20, RetentionDays: 7, MaxRows: 5000},
 		Lab:      LabConfig{Enabled: true, Addr: "127.0.0.1:9090"},
@@ -227,6 +239,22 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("AGENTSCOPE_DB_DSN"); v != "" {
 		cfg.Storage.DSN = v
+	}
+	if v, ok := os.LookupEnv("AGENTSCOPE_AUTH_ENABLED"); ok {
+		if b, err := strconv.ParseBool(v); err == nil {
+			cfg.Auth.Enabled = b
+		}
+	}
+	if v := os.Getenv("AGENTSCOPE_AUTH_TOKEN_FILE"); v != "" {
+		cfg.Auth.TokenFile = v
+	}
+	if v := os.Getenv("AGENTSCOPE_AUTH_SESSION_TTL"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			cfg.Auth.SessionTTL = Duration(d)
+		}
+	}
+	if v := os.Getenv("AGENTSCOPE_OPERATOR_TOKEN"); v != "" {
+		cfg.Auth.Token = strings.TrimSpace(v)
 	}
 	if v := os.Getenv("AGENTSCOPE_POLICY_PATH"); v != "" {
 		cfg.Policy.Path = v
@@ -323,6 +351,12 @@ func (c *Config) Validate() error {
 	}
 	if strings.TrimSpace(c.Policy.Path) == "" {
 		add("policy.path must not be empty")
+	}
+	if c.Auth.SessionTTL.Std() <= 0 {
+		add("auth.session_ttl must be > 0")
+	}
+	if c.Auth.Token != "" && len(c.Auth.Token) < 8 {
+		add("auth token must be at least 8 characters")
 	}
 	if c.Capture.MaxBodyBytes <= 0 || c.Capture.MaxBodyBytes > 16<<20 {
 		add("capture.max_body_bytes must be between 1 and 16777216")
@@ -436,6 +470,30 @@ func isRisk(s string) bool {
 		return true
 	}
 	return false
+}
+
+// OperatorTokenFilePath returns the configured token file. When auth.token_file is empty,
+// the default is operator.token next to the SQLite database file.
+func (c *Config) OperatorTokenFilePath() string {
+	if strings.TrimSpace(c.Auth.TokenFile) != "" {
+		return c.Auth.TokenFile
+	}
+	raw := strings.TrimSpace(c.Storage.DSN)
+	if raw == ":memory:" || strings.HasPrefix(raw, "file::memory:") || strings.Contains(raw, "mode=memory") {
+		return filepath.Join("data", "operator.token")
+	}
+	dsn := strings.TrimPrefix(raw, "file:")
+	if i := strings.Index(dsn, "?"); i >= 0 {
+		dsn = dsn[:i]
+	}
+	if dsn == "" {
+		return filepath.Join("data", "operator.token")
+	}
+	dir := filepath.Dir(dsn)
+	if dir == "." || dir == "" {
+		return "operator.token"
+	}
+	return filepath.Join(dir, "operator.token")
 }
 
 // ServerByID returns a configured server entry.

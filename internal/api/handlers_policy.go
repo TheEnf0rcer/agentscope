@@ -39,10 +39,21 @@ func (s *Server) policyResponse() map[string]any {
 }
 
 func (s *Server) handlePolicyReload(w http.ResponseWriter, r *http.Request) {
+	actor := s.actor(r)
+	sourcePath := s.eng.Policy().Path()
+	previousHash := s.eng.Policy().Snapshot().Hash
 	if err := s.eng.ReloadPolicy(); err != nil {
+		message := clipText(err.Error(), 400)
+		s.recordAudit(r.Context(), actor, domain.AuditPolicyReloadFailed, "policy", sourcePath, "Policy reload failed: "+message, map[string]any{
+			"source_path": sourcePath, "previous_hash": previousHash, "error": message,
+		})
 		apiError(w, http.StatusBadRequest, "policy_invalid", err.Error())
 		return
 	}
+	snap := s.eng.Policy().Snapshot()
+	s.recordAudit(r.Context(), actor, domain.AuditPolicyReloaded, "policy", sourcePath, "Reloaded policy from "+sourcePath, map[string]any{
+		"source_path": sourcePath, "previous_hash": previousHash, "new_hash": snap.Hash, "mode": snap.Policy.Mode,
+	})
 	writeJSON(w, http.StatusOK, s.policyResponse())
 }
 
@@ -214,6 +225,9 @@ func (s *Server) handleApprovalDecisionRoute(w http.ResponseWriter, r *http.Requ
 		apiError(w, http.StatusBadRequest, "invalid_request", "Request body must be valid JSON")
 		return
 	}
+	// The signed-in operator is the reviewer. A caller-supplied decided_by value is ignored.
+	actor := s.actor(r)
+	req.DecidedBy = actor
 	updated, err := s.gate.Decide(r.Context(), id, req)
 	if errors.Is(err, store.ErrNotFound) {
 		apiError(w, http.StatusNotFound, "not_found", "Approval not found")
@@ -231,6 +245,15 @@ func (s *Server) handleApprovalDecisionRoute(w http.ResponseWriter, r *http.Requ
 		apiError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
+	action, verb := domain.AuditApprovalRejected, "Rejected"
+	if updated.Status == domain.ApprovalApproved {
+		action, verb = domain.AuditApprovalApproved, "Approved"
+	}
+	s.recordAudit(r.Context(), actor, action, "approval", updated.ID, verb+" call "+updated.ToolName, map[string]any{
+		"approval_id": updated.ID, "decision_id": updated.DecisionID, "traffic_id": updated.TrafficID,
+		"tool_name": updated.ToolName, "server_id": updated.ServerID, "agent_id": updated.AgentID,
+		"session_id": updated.SessionID, "risk": updated.Risk, "decision": updated.Status, "note": updated.Note,
+	})
 	writeJSON(w, http.StatusOK, updated)
 }
 

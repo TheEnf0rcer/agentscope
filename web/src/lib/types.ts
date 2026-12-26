@@ -516,6 +516,38 @@ export interface LabRunResponse {
   findings_updated: number;
 }
 
+// ---------- Operator auth and audit ----------
+
+export interface AuthStatus {
+  auth_required: boolean;
+  authenticated: boolean;
+  operator: string;
+}
+
+export interface AuthSession {
+  authenticated: boolean;
+  operator?: string;
+  expires_at?: string;
+}
+
+export interface AuditEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  action: string;
+  target_type: string;
+  target_id: string;
+  summary: string;
+  details?: Record<string, unknown> | null;
+}
+
+export interface AuditListResponse {
+  items: AuditEntry[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
 // ---------- WebSocket ----------
 
 export interface WsMessage {

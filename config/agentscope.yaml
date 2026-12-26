@@ -16,6 +16,12 @@ storage:
   driver: sqlite
   dsn: "./data/agentscope.db"
 
+# Operator sign-in protects the dashboard and operator API. The token comes from
+# AGENTSCOPE_OPERATOR_TOKEN or token_file (default: operator.token next to the database).
+auth:
+  enabled: true
+  session_ttl: 12h
+
 policy:
   path: "./config/policy.yaml"
 

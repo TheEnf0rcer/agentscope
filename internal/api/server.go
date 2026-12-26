@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/TheEnf0rcer/agentscope/internal/approval"
+	"github.com/TheEnf0rcer/agentscope/internal/auth"
 	"github.com/TheEnf0rcer/agentscope/internal/config"
 	"github.com/TheEnf0rcer/agentscope/internal/engine"
 	"github.com/TheEnf0rcer/agentscope/internal/events"
@@ -43,17 +44,18 @@ type Deps struct {
 
 // Server holds API dependencies and route handlers.
 type Server struct {
-	cfg    *config.Config
-	st     store.Store
-	hub    *events.Hub
-	eng    *engine.Engine
-	gate   *approval.Gate
-	inv    *inventory.Service
-	proxy  *proxy.Manager
-	lab    *lab.Runner
-	log    *slog.Logger
-	nowFn  func() time.Time
-	static http.Handler
+	cfg          *config.Config
+	st           store.Store
+	hub          *events.Hub
+	eng          *engine.Engine
+	gate         *approval.Gate
+	inv          *inventory.Service
+	proxy        *proxy.Manager
+	lab          *lab.Runner
+	log          *slog.Logger
+	nowFn        func() time.Time
+	static       http.Handler
+	operatorAuth *auth.Service
 }
 
 // New creates an API server.
@@ -66,9 +68,20 @@ func New(d Deps) *Server {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	sessionTTL := 12 * time.Hour
+	var authEnabled bool
+	var operatorToken string
+	if d.Cfg != nil {
+		if d.Cfg.Auth.SessionTTL.Std() > 0 {
+			sessionTTL = d.Cfg.Auth.SessionTTL.Std()
+		}
+		authEnabled = d.Cfg.Auth.Enabled
+		operatorToken = d.Cfg.Auth.Token
+	}
 	return &Server{
 		cfg: d.Cfg, st: d.Store, hub: d.Hub, eng: d.Engine, gate: d.Gate, inv: d.Inventory, proxy: d.Proxy,
 		lab: d.Lab, log: log, nowFn: nowFn, static: webui.Handler(),
+		operatorAuth: auth.NewService(operatorToken, sessionTTL, authEnabled, nowFn),
 	}
 }
 
@@ -78,6 +91,10 @@ func (s *Server) now() time.Time { return s.nowFn().UTC() }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/health", only("GET", s.handleHealth))
+	mux.HandleFunc("/api/v1/auth/status", only("GET", s.handleAuthStatus))
+	mux.HandleFunc("/api/v1/auth/login", only("POST", s.handleAuthLogin))
+	mux.HandleFunc("/api/v1/auth/logout", only("POST", s.handleAuthLogout))
+	mux.HandleFunc("/api/v1/audit", only("GET", s.handleAuditList))
 	mux.HandleFunc("/api/v1/dashboard", only("GET", s.handleDashboard))
 	mux.HandleFunc("/api/v1/traffic", only("GET", s.handleTrafficList))
 	mux.HandleFunc("/api/v1/traffic/export", only("GET", s.handleTrafficExport))
@@ -106,7 +123,7 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("/mcp/", s.handleMCPRoute)
 	mux.Handle("/", s.static)
-	return s.wrap(mux)
+	return s.wrap(s.authGate(mux))
 }
 
 // only restricts a handler to one HTTP method.
@@ -218,7 +235,7 @@ func (s *Server) wrap(next http.Handler) http.Handler {
 			if reqHeaders := strings.TrimSpace(r.Header.Get("Access-Control-Request-Headers")); reqHeaders != "" {
 				sw.Header().Set("Access-Control-Allow-Headers", reqHeaders)
 			} else {
-				sw.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-Id, X-AgentScope-Session, X-AgentScope-Agent, X-AgentScope-Role, X-AgentScope-Trace-Id, X-AgentScope-Parent-Span-Id, X-AgentScope-Content-Trust, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Traceparent")
+				sw.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-Id, X-AgentScope-Operator, X-AgentScope-Session, X-AgentScope-Agent, X-AgentScope-Role, X-AgentScope-Trace-Id, X-AgentScope-Parent-Span-Id, X-AgentScope-Content-Trust, Mcp-Session-Id, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Traceparent")
 			}
 			sw.Header().Set("Access-Control-Max-Age", "600")
 			if r.Method == http.MethodOptions {

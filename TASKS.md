@@ -81,6 +81,16 @@ Persistent work tracker. Updated after every phase.
 - [x] Re-reviewed Dockerfile and Compose; `.dockerignore` excludes host build/test leftovers; Compose forwards capture, lab, timeout, and redaction variables from `.env`
 - [x] Simulated the Docker web and Go stages from a `.dockerignore`-filtered context and ran the result with read-only app files and a writable data directory
 
+## Operator sign-in and audit log
+
+- [x] Local operator token (`AGENTSCOPE_OPERATOR_TOKEN` or `auth.token_file`, auto-generated with mode 0600) and signed HttpOnly session cookies
+- [x] Auth gate on dashboard API, WebSocket, and embedded UI sign-in screen; health, auth endpoints, and agent-facing MCP/HTTP gateway routes stay open
+- [x] Approval decisions record the signed-in operator as `decided_by` and write `approval.approved` / `approval.rejected` audit records
+- [x] Policy reloads write `policy.reloaded` / `policy.reload_failed` audit records; sign-in and sign-out are recorded too
+- [x] Audit log store table, `GET /api/v1/audit`, and dashboard Audit log page with action filters and live refresh
+- [x] Tests: auth package, store audit log, config auth env/validation, API auth gate and audit records, Playwright sign-in and audit assertions
+- [x] Docs and examples updated (README, API, SECURITY, DATABASE, .env.example, docker-compose.yml, smoke script)
+
 ## Verification log
 
 - `gofmt -l cmd internal`: clean.
@@ -96,6 +106,7 @@ Persistent work tracker. Updated after every phase.
 - Review pass: Docker stages simulated outside Docker from a `.dockerignore`-filtered context (web `npm ci` + build, Go embed + `CGO_ENABLED=0` builds); the binary served health, static UI, seeded metrics, and a 10/10 lab run with read-only app files and a writable data directory.
 - Review pass: Playwright E2E was not rerun after the review edits because Chromium system libraries were not present in the restarted runner; e2e selectors were not changed.
 - GitHub Actions CI on GitHub: passed on `main` (Go, web, and Playwright).
+- Operator sign-in and audit log: `gofmt -l cmd internal` clean; `go vet ./...` passed; `go test ./... -count=1` all packages passed (new auth, store audit, config auth, and API auth/audit tests); `npm run typecheck` and `npm run build` in `web/` passed; `npx playwright test` 8 passed on Chromium (new sign-in gate and audit log checks); `scripts/smoke.sh` passed against a fresh server with a generated operator token (anonymous dashboard returns 401).
 - Not executed: Docker image build and `docker compose up` (no Docker daemon in this workspace).
 
 ## Known limitations / follow-ups
@@ -104,4 +115,4 @@ Persistent work tracker. Updated after every phase.
 - HTTP+SSE transport (2024-11-05) is not supported.
 - Docker Compose could not be executed in this workspace (no Docker daemon). The Docker stages were simulated outside Docker and the runtime layout was tested with read-only app files.
 - Legacy stateful stdio servers shared by several downstream sessions need care; current MCP is stateless.
-- No operator authentication; keep the default loopback bind or add an authenticating reverse proxy.
+- Operator sign-in uses one local token with no roles or multi-user accounts; agent-facing proxy and gateway routes stay open on the listener. Keep the default loopback bind or add an authenticating reverse proxy for shared deployments.

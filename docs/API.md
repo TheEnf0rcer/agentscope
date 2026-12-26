@@ -12,6 +12,7 @@ All REST endpoints are under `/api/v1` and return JSON unless noted. Field names
 | 201 | Created (event ingest) |
 | 204 | Success with no body (method forwarding to upstream) |
 | 400 | Invalid JSON, unknown filter value, failed validation |
+| 401 | Operator sign-in required, or invalid token / session |
 | 403 | Origin rejected, or HTTP tool blocked by policy |
 | 404 | Unknown id / server / tool |
 | 405 | Method not allowed |
@@ -23,6 +24,8 @@ All REST endpoints are under `/api/v1` and return JSON unless noted. Field names
 | 503 | Storage unavailable (health check) |
 
 Common headers: `X-AgentScope-Session` (MCP proxy), `X-AgentScope-Traffic-Id` (proxy and HTTP gateway), `X-Request-Id` (API). CORS is enabled only for `server.allowed_origins`.
+
+Operator authentication: all routes below require either `Authorization: Bearer <operator-token>` or the signed session cookie (`agentscope_operator`, set by `POST /api/v1/auth/login`), except `GET /api/v1/health`, the `/api/v1/auth/*` endpoints, `/api/v1/http-tools/*` (agent gateway), static UI files, and `/mcp/*`. Missing or invalid credentials return HTTP 401 (`{"error":{"code":"unauthorized",...}}`) with `WWW-Authenticate: Bearer realm="agentscope"`. See §12 for the auth and audit endpoints.
 
 ## 1. Health and dashboard
 
@@ -293,7 +296,7 @@ Configured `redaction.literals` are omitted from the returned `policy` object.
 
 ### `POST /api/v1/policy/reload`
 
-Response: same shape as `GET /api/v1/policy`. 400 with `{error:{code:"policy_invalid", ...}}` and the prior policy stays active.
+Response: same shape as `GET /api/v1/policy`. 400 with `{error:{code:"policy_invalid", ...}}` and the prior policy stays active. Every reload attempt writes an audit record (`policy.reloaded` or `policy.reload_failed`) with the authenticated operator.
 
 ### `POST /api/v1/policy/evaluate`
 
@@ -341,7 +344,7 @@ Response: `{"dry_run": true, "evaluated_at": "...", "result": EvalResult}` where
 
 ### `POST /api/v1/approvals/{id}/decision`
 
-Request: `{"decision": "approved" | "rejected", "decided_by": "operator", "note": "optional"}`. Response 200: updated `Approval`. Only pending, unexpired approvals can be decided; otherwise 409 (`not_pending` / `expired`). Triggers the waiting call to resume or fail.
+Request: `{"decision": "approved" | "rejected", "note": "optional"}`. The reviewer is the authenticated operator: the session's operator name, or the `X-AgentScope-Operator` header for bearer-token calls (default `operator`). A `decided_by` value in the request body is ignored. Response 200: updated `Approval`. Only pending, unexpired approvals can be decided; otherwise 409 (`not_pending` / `expired`). Triggers the waiting call to resume or fail. Every successful decision writes an audit record (`approval.approved` or `approval.rejected`).
 
 ## 6. Findings
 
@@ -428,13 +431,13 @@ The URL, method, destination, and timeout are fixed in configuration. Argument p
 
 ## 9. WebSocket
 
-`GET /api/v1/ws` (upgrade). Origin rule: same host as the request or in `server.allowed_origins`; no Origin is allowed for non-browser clients. The server sends JSON text frames:
+`GET /api/v1/ws` (upgrade). Requires operator credentials (session cookie or bearer token); anonymous upgrades return HTTP 401. Origin rule: same host as the request or in `server.allowed_origins`; no Origin is allowed for non-browser clients. The server sends JSON text frames:
 
 ```json
 {"type": "traffic.updated", "ts": "2026-12-26T02:00:00.000Z", "data": { /* summary or minimal change */ }}
 ```
 
-First frame: `{"type":"hello","ts":"...","data":{"version":"0.1.0"}}`. Event types: `traffic.created`, `traffic.updated`, `decision.created`, `approval.created`, `approval.updated`, `event.created`, `inventory.updated`, `finding.created`, `finding.updated`, `lab.completed`, `policy.updated`, `server.health`, `metrics.updated`. Server pings every 30 seconds. Clients do not need to send messages; inbound data is ignored. A client whose send buffer fills is disconnected. Clients should refetch the related resource (events are invalidations, not full state).
+First frame: `{"type":"hello","ts":"...","data":{"version":"0.1.0"}}`. Event types: `traffic.created`, `traffic.updated`, `decision.created`, `approval.created`, `approval.updated`, `event.created`, `inventory.updated`, `finding.created`, `finding.updated`, `lab.completed`, `policy.updated`, `server.health`, `metrics.updated`, `audit.created`. Server pings every 30 seconds. Clients do not need to send messages; inbound data is ignored. A client whose send buffer fills is disconnected. Clients should refetch the related resource (events are invalidations, not full state).
 
 ## 10. MCP inspection proxy
 
@@ -473,4 +476,61 @@ Capture retention: traffic older than `capture.retention_days` or beyond `captur
 
 ## 11. Static UI
 
-`GET /` and non-API paths serve the embedded Next.js export with an SPA fallback to `index.html`. Unknown `/api/*` paths return JSON 404. API routes take priority over static files.
+`GET /` and non-API paths serve the embedded Next.js export with an SPA fallback to `index.html`. The static shell is public so the sign-in screen can load; all data comes from authenticated API calls. Unknown `/api/*` paths return JSON 404. API routes take priority over static files.
+
+## 12. Operator sign-in and audit log
+
+### `GET /api/v1/auth/status`
+
+Public. Response when sign-in is enabled: `{"auth_required": true, "authenticated": false, "operator": ""}`. When signed in, `operator` is the session operator name. When `auth.enabled` is false: `{"auth_required": false, "authenticated": true, "operator": "operator"}`.
+
+### `POST /api/v1/auth/login`
+
+Public. Request: `{"token": "<operator-token>", "operator": "optional name"}`. Success returns 200 `{"authenticated": true, "operator": "alice", "expires_at": "..."}` and sets `Set-Cookie: agentscope_operator=<signed session>; Path=/; HttpOnly; SameSite=Strict; Max-Age=<ttl>`. The cookie is HMAC-SHA256 signed with a key derived from the token and stores the operator name and expiry. Wrong token: 401 `invalid_token`. Missing token: 400 `invalid_request`. Sign-in disabled: 400 `auth_disabled`. A successful sign-in writes an `auth.login` audit record. Failed attempts are logged without the token value.
+
+### `POST /api/v1/auth/logout`
+
+Clears the session cookie and returns `{"authenticated": false}`. Writes an `auth.logout` audit record when a signed-in operator calls it.
+
+### Token and operator identity
+
+- Configure the token with `AGENTSCOPE_OPERATOR_TOKEN` or `auth.token_file` (default: `operator.token` next to the SQLite database). If neither exists, the server generates a random 32-byte token at startup and writes the file with mode 0600. Tokens are never read from YAML and never returned by the API.
+- Bearer-token callers may send `X-AgentScope-Operator: <name>` to set the operator identity used for `decided_by` and audit records. It defaults to `operator`.
+- Session cookies expire after `auth.session_ttl` (default `12h`). The web UI returns to the sign-in screen on any 401 from an operator API call.
+
+### `GET /api/v1/audit`
+
+Query: `action` (optional; one of `auth.login`, `auth.logout`, `approval.approved`, `approval.rejected`, `policy.reloaded`, `policy.reload_failed`), `actor` (optional), `limit` (default 100, max 500), `offset` (default 0). Response:
+
+```json
+{
+  "items": [
+    {
+      "id": "aud_...",
+      "timestamp": "2026-12-26T12:00:00Z",
+      "actor": "alice",
+      "action": "approval.approved",
+      "target_type": "approval",
+      "target_id": "apr_...",
+      "summary": "Approved call email.send_email",
+      "details": {
+        "approval_id": "apr_...", "decision_id": "dec_...", "traffic_id": "trf_...",
+        "tool_name": "email.send_email", "server_id": "mock-mcp-http", "agent_id": "support-copilot",
+        "session_id": "demo-1", "risk": "high", "decision": "approved", "note": "Reviewed"
+      }
+    }
+  ],
+  "total": 1, "limit": 100, "offset": 0
+}
+```
+
+Order is newest first. Unknown `action` values return 400. `details` shapes:
+
+| Action | target_type | details |
+| --- | --- | --- |
+| `approval.approved` / `approval.rejected` | `approval` | approval, decision, traffic, tool, server, agent, session, risk, decision, note |
+| `policy.reloaded` | `policy` | `source_path`, `previous_hash`, `new_hash`, `mode` |
+| `policy.reload_failed` | `policy` | `source_path`, `previous_hash`, `error` |
+| `auth.login` / `auth.logout` | `operator` | `operator` (and `session_expires_at` for sign-in) |
+
+Audit entries are append-only through the API; there is no update or delete endpoint. A failed audit write is logged and does not roll back the approval or policy reload. The traffic janitor does not prune the audit log.

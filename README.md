@@ -58,7 +58,7 @@ make build       # typecheck and build UI, embed it, build Go binaries
 make run         # serve on http://127.0.0.1:8080 with demo data
 ```
 
-Open `http://127.0.0.1:8080`. A fresh database is seeded with demo traffic, inventory, findings, a completed lab run, and one pending approval that expires after 60 seconds.
+Open `http://127.0.0.1:8080` and sign in as the operator. On first start AgentScope creates `./data/operator.token` (mode 0600); open that file and paste its value on the sign-in screen. Set `AGENTSCOPE_OPERATOR_TOKEN` to choose your own token. A fresh database is seeded with demo traffic, inventory, findings, a completed lab run, and one pending approval that expires after 60 seconds.
 
 Manual steps are also supported:
 
@@ -76,7 +76,7 @@ The default bind address is `127.0.0.1:8080` and the lab uses `127.0.0.1:9090`. 
 AGENTSCOPE_ADDR=0.0.0.0:3000 AGENTSCOPE_ALLOWED_ORIGINS=http://localhost:3000 ./bin/agentscope --config ./config/agentscope.yaml
 ```
 
-Only bind to a non-loopback address behind your own access controls. AgentScope has no user authentication. If a reverse proxy rewrites the `Host` header, add the public origin to `server.allowed_origins` (or `AGENTSCOPE_ALLOWED_ORIGINS`). Same-host WebSocket upgrades are accepted only when the browser `Origin` host matches the request `Host`; a rewritten host otherwise returns HTTP 403.
+Only bind to a non-loopback address behind your own access controls. AgentScope protects the dashboard and operator API with local operator sign-in, but it has no roles or multi-user isolation. If a reverse proxy rewrites the `Host` header, add the public origin to `server.allowed_origins` (or `AGENTSCOPE_ALLOWED_ORIGINS`). Same-host WebSocket upgrades are accepted only when the browser `Origin` host matches the request `Host`; a rewritten host otherwise returns HTTP 403.
 
 ## Configuration
 
@@ -84,12 +84,29 @@ Configuration precedence is: built-in defaults < `config/agentscope.yaml` < envi
 
 Key files:
 
-- `config/agentscope.yaml`: listener, storage, capture limits, lab, demo seeding, MCP servers, HTTP tools, tool annotations.
+- `config/agentscope.yaml`: listener, operator sign-in (session lifetime, optional token file), storage, capture limits, lab, demo seeding, MCP servers, HTTP tools, tool annotations.
 - `config/policy.yaml`: active security policy and redaction rules.
 
 MCP upstreams use `${LAB_URL}` for the bundled synthetic lab. Stdio upstreams use `./bin/mock-mcp --lab-url ${LAB_URL}`. Environment variable references such as `${MY_HEADER}` are expanded at runtime. Do not put secrets in YAML. For upstream headers, use `headers_from_env` with host environment values.
 
 The database is SQLite at `./data/agentscope.db` by default. Set `AGENTSCOPE_DATA_DIR` or `AGENTSCOPE_DB_DSN` to change it. Seeding runs only when there is no traffic, finding, or lab-run data yet, and is safe to repeat.
+
+## Operator sign-in and audit log
+
+The dashboard and the operator API (`/api/v1/*`) need operator credentials. Health, the sign-in endpoints, the static UI files, and agent-facing routes (`/mcp/*`, `/api/v1/http-tools/*`) stay reachable without sign-in.
+
+- **Token source:** `AGENTSCOPE_OPERATOR_TOKEN` takes priority. Otherwise AgentScope reads `auth.token_file` (default: `operator.token` next to the SQLite database, usually `./data/operator.token`). On first start, if the file is missing, AgentScope generates a random token and writes it with mode 0600. The token is never logged and never read from YAML.
+- **Sign-in:** open the dashboard, enter the token and an optional operator name, and select **Sign in**. The operator name is recorded in the audit log and added to approval decisions. The session is an HttpOnly, SameSite=Strict cookie signed with the token; `auth.session_ttl` defaults to 12h. Select **Sign out** in the sidebar to end the session.
+- **Tokens for scripts:** send `Authorization: Bearer <token>`. For token calls, the audit actor is the `X-AgentScope-Operator` header (default: `operator`).
+- **Approvals:** the signed-in operator is recorded as `decided_by`. A `decided_by` value in the request body is ignored.
+- **Audit log:** the **Audit log** page (or `GET /api/v1/audit?action=&actor=&limit=&offset=`) lists sign-ins, sign-outs, approved and rejected calls, and successful or failed policy reloads with the actor, target, and details.
+- Set `AGENTSCOPE_AUTH_ENABLED=false` only for isolated local testing. In that mode the dashboard and API are open and the audit log still records `operator` as the actor.
+
+```bash
+TOKEN="$(cat ./data/operator.token)"
+curl -sS http://127.0.0.1:8080/api/v1/dashboard -H "Authorization: Bearer $TOKEN"
+curl -sS http://127.0.0.1:8080/api/v1/audit?limit=20 -H "Authorization: Bearer $TOKEN"
+```
 
 ## Connect an MCP client
 
@@ -144,12 +161,15 @@ The method, URL, destination, and timeout are fixed in configuration. Path argum
 List pending approvals with `GET /api/v1/approvals?status=pending`. Decide one with:
 
 ```bash
+TOKEN="$(cat ./data/operator.token)"
 curl -sS -X POST http://127.0.0.1:8080/api/v1/approvals/apr_xxx/decision \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'X-AgentScope-Operator: alice' \
   -H 'Content-Type: application/json' \
-  -d '{"decision":"approved","decided_by":"operator","note":"Reviewed"}'
+  -d '{"decision":"approved","note":"Reviewed"}'
 ```
 
-The waiting call resumes with the upstream result on approval, or fails with `-32011` / HTTP 403 on rejection. A second decision returns HTTP 409. Clients can also approve or reject on the dashboard.
+The signed-in operator (or the `X-AgentScope-Operator` header for token calls) is recorded as `decided_by` and in the audit log. The waiting call resumes with the upstream result on approval, or fails with `-32011` / HTTP 403 on rejection. A second decision returns HTTP 409. Clients can also approve or reject on the dashboard.
 
 ## Synthetic validation lab
 
@@ -188,9 +208,9 @@ make e2e         # Playwright E2E on loopback :3100 with fresh seeded .e2e-data
 make smoke BASE_URL=http://127.0.0.1:8080   # needs curl and python3
 ```
 
-- Go unit tests cover config, redaction, tracing, policy, store, events, synthetic lab, mock MCP, and seed idempotence.
-- Go integration tests in `internal/api` cover HTTP and stdio proxying, SSE streaming, policy blocks, approval approve/reject/timeout, header validation, stdio id remapping and concurrency, gateway redaction at rest, REST, WebSocket, and exports.
-- Playwright tests in `web/e2e` start a fresh seeded server on `127.0.0.1:3100` with `.e2e-data`, then drive the dashboard, traffic inspector, inventory, execution graph, policy simulator, validation lab, and findings exports in Chromium. Install the browser once with `cd web && npx playwright install --with-deps chromium` (the `--with-deps` step needs root; on CI it runs in the workflow).
+- Go unit tests cover config, redaction, tracing, policy, store, events, synthetic lab, mock MCP, operator auth, audit log storage, and seed idempotence.
+- Go integration tests in `internal/api` cover HTTP and stdio proxying, SSE streaming, policy blocks, approval approve/reject/timeout, header validation, stdio id remapping and concurrency, gateway redaction at rest, REST, WebSocket, exports, operator sign-in, and audit records for approvals and policy reloads.
+- Playwright tests in `web/e2e` start a fresh seeded server on `127.0.0.1:3100` with `.e2e-data` (fixed test-only operator token), then drive operator sign-in, the audit log, dashboard, traffic inspector, inventory, execution graph, policy simulator, validation lab, and findings exports in Chromium. Install the browser once with `cd web && npx playwright install --with-deps chromium` (the `--with-deps` step needs root; on CI it runs in the workflow).
 - `scripts/start-e2e-server.sh` wipes only `.e2e-data` and uses lab port `9191`; it never touches `./data`.
 
 The CI workflow in `.github/workflows/ci.yml` runs the Go, web, and Playwright checks on pushes to `main`, on pull requests, and on manual dispatch.
@@ -199,7 +219,8 @@ The CI workflow in `.github/workflows/ci.yml` runs the Go, web, and Playwright c
 
 - All captured bodies, headers, query parameters, and exported data are redacted before storage. Live client responses and upstream calls are not altered.
 - Secrets are never logged. Upstream stderr is discarded. Logs use structured JSON with ids, tool names, verdicts, and error classes only.
-- The proxy and API do not provide authentication. Bind to loopback and put remote access behind your own reverse proxy and authentication.
+- The dashboard and operator API require local operator sign-in (token plus a signed HttpOnly cookie, or a bearer token). Agent-facing proxy and gateway routes stay open for agents; keep the listener on loopback.
+- Every approval decision and policy reload is recorded in the audit log with the operator identity, together with sign-in and sign-out events.
 - Untrusted content rules apply to non-read-only tools by default. Untrusted content is marked by the caller or detected by configured patterns in tool arguments.
 - Findings evidence and HTML exports are escaped and self-contained. HTML exports contain no scripts or external links.
 - Requests, SSE buffers, WebSocket buffers, body captures, and stdio frames have explicit size limits. Slow WebSocket clients are disconnected.
@@ -213,7 +234,7 @@ See [docs/SECURITY.md](docs/SECURITY.md) for the threat model.
 - Legacy stateful stdio servers shared by several downstream clients need care. JSON-RPC ids are remapped per request, but the upstream process is shared per configured server id.
 - Approval waits are synchronous and bounded by `approval.timeout_seconds`. A disconnected client cancels its wait; there is no background replay.
 - Model reasoning is out of scope. AgentScope stores observable protocol traffic and events your agent explicitly posts.
-- Multi-user authentication, hosted SaaS features, distributed tracing storage, and multi-node rate limiting are out of scope.
+- Operator sign-in uses one local token and is not multi-user. Roles, per-user accounts, SSO, hosted SaaS features, distributed tracing storage, and multi-node rate limiting are out of scope.
 
 ## License
 

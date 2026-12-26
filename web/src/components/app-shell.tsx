@@ -9,11 +9,17 @@ import {
   FlaskConical,
   LayoutDashboard,
   LockKeyhole,
+  LogOut,
+  ScrollText,
   ShieldCheck,
+  UserRound,
   Workflow,
   type LucideIcon,
 } from "lucide-react";
 import type { ReactNode } from "react";
+import { LoginScreen } from "@/components/login-screen";
+import { Spinner } from "@/components/states";
+import { AuthProvider, useAuth } from "@/lib/auth";
 import { cn } from "@/lib/utils";
 import { LiveProvider, useLiveStatus } from "@/lib/ws";
 
@@ -44,6 +50,7 @@ const NAV_GROUPS: NavGroup[] = [
       { href: "/policies", label: "Policies", icon: ShieldCheck },
       { href: "/lab", label: "Validation Lab", icon: FlaskConical },
       { href: "/findings", label: "Findings", icon: Bug },
+      { href: "/audit", label: "Audit log", icon: ScrollText },
     ],
   },
 ];
@@ -106,6 +113,7 @@ function LiveStatus({ compact = false }: { compact?: boolean }) {
 }
 
 function Sidebar({ pathname }: { pathname: string }) {
+  const { operator, logout } = useAuth();
   return (
     <aside className="fixed inset-y-0 left-0 z-40 hidden w-64 flex-col border-r border-border bg-[#070b11]/95 backdrop-blur-xl lg:flex">
       <div className="flex h-16 shrink-0 items-center border-b border-border/80 px-5">
@@ -148,6 +156,21 @@ function Sidebar({ pathname }: { pathname: string }) {
 
       <div className="shrink-0 space-y-3 border-t border-border/80 p-4">
         <LiveStatus />
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-[#080d14] px-3 py-2">
+          <span className="flex min-w-0 items-center gap-2 text-xs text-slate-300" title={`Signed in as ${operator}`}>
+            <UserRound className="size-3.5 shrink-0 text-cyan-300/80" />
+            <span className="truncate">{operator}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => void logout()}
+            aria-label="Sign out"
+            className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-slate-400 outline-none transition-colors hover:bg-white/[0.05] hover:text-slate-100 focus-visible:ring-2 focus-visible:ring-ring/60"
+          >
+            <LogOut className="size-3.5" />
+            Sign out
+          </button>
+        </div>
         <div className="flex items-center justify-between px-1 text-[11px] text-slate-500">
           <span className="inline-flex items-center gap-1.5">
             <LockKeyhole className="size-3 text-emerald-400/80" />
@@ -161,11 +184,22 @@ function Sidebar({ pathname }: { pathname: string }) {
 }
 
 function MobileHeader({ pathname }: { pathname: string }) {
+  const { logout } = useAuth();
   return (
     <header className="sticky top-0 z-50 border-b border-border bg-[#070b11]/92 backdrop-blur-xl lg:hidden">
-      <div className="flex h-14 items-center justify-between px-4">
+      <div className="flex h-14 items-center justify-between gap-2 px-4">
         <BrandMark />
-        <LiveStatus compact />
+        <div className="flex items-center gap-2">
+          <LiveStatus compact />
+          <button
+            type="button"
+            onClick={() => void logout()}
+            aria-label="Sign out"
+            className="inline-flex size-8 items-center justify-center rounded-lg border border-border bg-[#0b1119] text-slate-400 outline-none transition-colors hover:text-slate-100 focus-visible:ring-2 focus-visible:ring-ring/60"
+          >
+            <LogOut className="size-3.5" />
+          </button>
+        </div>
       </div>
       <nav className="scrollbar-thin flex gap-1 overflow-x-auto border-t border-border/70 px-3 py-2" aria-label="Main navigation">
         {NAV_GROUPS.flatMap((group) => group.items).map((item) => {
@@ -193,7 +227,7 @@ function MobileHeader({ pathname }: { pathname: string }) {
   );
 }
 
-export function AppShell({ children }: { children: ReactNode }) {
+function AuthenticatedShell({ children }: { children: ReactNode }) {
   const rawPathname = usePathname();
   const pathname = normalizePath(rawPathname);
 
@@ -216,5 +250,30 @@ export function AppShell({ children }: { children: ReactNode }) {
         </div>
       </div>
     </LiveProvider>
+  );
+}
+
+function AuthGate({ children }: { children: ReactNode }) {
+  const { ready, authenticated } = useAuth();
+  if (!ready) {
+    return (
+      <div className="relative flex min-h-screen items-center justify-center">
+        <div className="app-backdrop pointer-events-none fixed inset-0 z-0" aria-hidden="true" />
+        <div className="relative z-10 flex items-center gap-2 text-xs text-slate-400">
+          <Spinner className="size-4 text-cyan-300" />
+          Checking operator session…
+        </div>
+      </div>
+    );
+  }
+  if (!authenticated) return <LoginScreen />;
+  return <AuthenticatedShell>{children}</AuthenticatedShell>;
+}
+
+export function AppShell({ children }: { children: ReactNode }) {
+  return (
+    <AuthProvider>
+      <AuthGate>{children}</AuthGate>
+    </AuthProvider>
   );
 }

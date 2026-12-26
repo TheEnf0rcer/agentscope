@@ -349,6 +349,37 @@ type ApprovalFilter struct {
 	Limit  int
 }
 
+// Audit action names recorded for operator actions.
+const (
+	AuditLogin              = "auth.login"
+	AuditLogout             = "auth.logout"
+	AuditApprovalApproved   = "approval.approved"
+	AuditApprovalRejected   = "approval.rejected"
+	AuditPolicyReloaded     = "policy.reloaded"
+	AuditPolicyReloadFailed = "policy.reload_failed"
+)
+
+// AuditEntry records who did what to an operator-controlled object: approvals,
+// policy reloads, and operator sign-in events.
+type AuditEntry struct {
+	ID         string          `json:"id"`
+	Timestamp  time.Time       `json:"timestamp"`
+	Actor      string          `json:"actor"`
+	Action     string          `json:"action"`
+	TargetType string          `json:"target_type"`
+	TargetID   string          `json:"target_id"`
+	Summary    string          `json:"summary"`
+	Details    json.RawMessage `json:"details"`
+}
+
+// AuditFilter controls audit log queries.
+type AuditFilter struct {
+	Action string
+	Actor  string
+	Limit  int
+	Offset int
+}
+
 // AuthorizationInfo is the policy-derived authorization view for a tool.
 type AuthorizationInfo struct {
 	State  string   `json:"state"`

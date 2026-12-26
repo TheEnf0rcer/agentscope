@@ -4,7 +4,7 @@
 
 AgentScope is a local security testing workbench for AI agent tool use. It observes and controls traffic between an agent and MCP servers or fixed HTTP tools that the developer configured. It also provides an isolated synthetic lab so policy controls can be tested without real targets or real data.
 
-The system is a single-user, loopback-first tool. It has no login, roles for operators, or multi-tenant isolation. Do not expose it directly to untrusted networks.
+The system is a single-operator, loopback-first tool. The dashboard and operator API require local operator sign-in with a token, and operator actions are written to an audit log. There are no operator roles or multi-tenant isolation. Do not expose it directly to untrusted networks.
 
 ## 2. Assets
 
@@ -15,13 +15,15 @@ The system is a single-user, loopback-first tool. It has no login, roles for ope
 | Policy file and active policy snapshot | Decide which tools may run and which need approval. |
 | SQLite database and exports | Copies of stored traffic, findings, and lab results. |
 | Synthetic lab fixtures | Fake data with `.invalid` / `.example` domains and labelled fake keys. Not real secrets. |
+| Operator token, token file, and session cookies | Control access to the dashboard and operator API, approvals, and policy reloads. |
+| Audit log | Records who approved or rejected calls, who changed the policy, and sign-in events. |
 | Agent actions (tool calls through proxy or gateway) | A malicious or confused agent may try to misuse tools or cross session boundaries. |
 
 ## 3. Trust boundaries
 
 1. **Agent / MCP client → AgentScope proxy and gateway.** Untrusted input: JSON-RPC bodies, headers, arguments, session and role claims. Every tool call is parsed, size-limited, and evaluated by policy before any upstream request.
 2. **AgentScope → configured upstreams.** Only developer-configured servers, fixed URLs, and fixed methods are contacted. Upstream responses are treated as untrusted data and redacted before storage.
-3. **Browser → AgentScope API.** The static UI is same-origin. CORS and WebSocket origins are checked against the request host and `server.allowed_origins`. There is no operator authentication, so network access must be restricted separately.
+3. **Browser / operator script → AgentScope API.** Operator API routes, the WebSocket, and dashboard data require a local operator token (bearer header or signed HttpOnly, SameSite=Strict session cookie). The static UI shell is public so the sign-in screen can load. CORS and WebSocket origins are checked against the request host and `server.allowed_origins`. Agent-facing proxy and gateway routes stay open for agents, so network access must still be restricted separately.
 4. **AgentScope → SQLite and export files.** Data at rest is redacted and bounded. Exports read only stored, sanitized fields.
 5. **Synthetic lab → live system.** The lab is a separate in-memory service bound to loopback. The lab runner uses a separate in-memory store. It never reaches external networks or writes live traffic.
 
@@ -40,6 +42,10 @@ The system is a single-user, loopback-first tool. It has no login, roles for ope
 | Slow or malicious streaming clients | Request bodies, captures, SSE buffers, WebSocket buffers, and stdio frames have explicit limits. Slow WebSocket subscribers are disconnected instead of blocking publishers. Upstream calls are bounded by configured timeouts. |
 | Malformed JSON-RPC or embedded newlines in stdio messages | JSON-RPC is validated strictly. Batches, invalid ids, client-sent responses, embedded newlines, and oversized bodies are rejected with JSON-RPC errors. |
 | Unauthorized browser origin | CORS preflight and WebSocket upgrades accept only the request host or configured origins. Other origins receive HTTP 403. |
+| Unauthorized access to the dashboard or operator API | Operator routes require a token or a signed session cookie. Tokens are compared in constant time. The token is never logged, never returned by the API, and never read from YAML. The generated token file uses mode 0600. |
+| Forged reviewer identity or missing accountability | The approval reviewer (`decided_by`) comes from the authenticated session, or the `X-AgentScope-Operator` header for bearer calls; a `decided_by` value in the request body is ignored. Every approval, rejection, policy reload, and sign-in/sign-out appends an audit record with actor, action, target, and details. |
+| Session cookie theft or tampering | Session cookies are HttpOnly and SameSite=Strict and carry an HMAC-SHA256 signature tied to the token and expiry. Tampered, expired, or foreign-signed cookies are rejected with HTTP 401. Signing out clears the cookie. |
+| Cross-site request forgery against operator actions | SameSite=Strict cookies, same-host or allowed-origin checks on requests with an `Origin` header, and JSON request bodies limit cross-site form posts. |
 | Filesystem or privilege misuse in a container | The image runs as a non-root user. The Compose service sets a read-only root filesystem, a tmpfs `/tmp`, all capabilities dropped, and `no-new-privileges`. Only `/data` is a writable volume. |
 | Denial of service through unbounded data | Capture retention days and max rows prune old traffic. Lab runs are bounded. Approval waits are bounded by `approval.timeout_seconds`. |
 
@@ -71,6 +77,10 @@ The synthetic lab binds to loopback. Its mock MCP server uses the official Go SD
 
 - Keep the default bind address `127.0.0.1` for local use. The container binds `0.0.0.0` inside its network namespace; Compose publishes only `127.0.0.1:8080`.
 - Do not expose AgentScope to a public network without an authenticating reverse proxy, TLS, and network controls. The API can approve tool calls and reload policy.
+- Keep the operator token file readable only by the service user (mode 0600 is set on creation). In containers it lives in the `/data` volume; read it with `docker compose exec agentscope cat /data/operator.token`.
+- Prefer `AGENTSCOPE_OPERATOR_TOKEN` from your secret store for shared or scripted use. Do not put the token in `config/agentscope.yaml`, shell history, or logs.
+- Set `AGENTSCOPE_AUTH_ENABLED=false` only for isolated local testing; the startup log warns when sign-in is disabled.
+- Use a long random token (the generated token has 256 bits of entropy) and sign out on shared workstations. Sessions last `auth.session_ttl` (default 12 hours).
 - Restrict filesystem permissions on the SQLite database, exports, and `.env` files. Even with redaction, captured metadata can be sensitive.
 - Store upstream credentials in host environment variables and reference them with `headers_from_env`. Never commit them to `config/agentscope.yaml` or `policy.yaml`.
 - Keep `capture.retention_days` and `capture.max_rows` small. Set `capture.enabled=false` to record metadata without bodies if you do not need payloads.
@@ -87,4 +97,6 @@ The synthetic lab binds to loopback. Its mock MCP server uses the official Go SD
 - Deprecated MCP HTTP+SSE (`2024-11-05`) is not supported and should be upgraded or handled outside the proxy.
 - Pattern-based untrusted-content detection is best-effort. Explicit trust marking by the agent or caller is stronger.
 - Redaction is pattern- and name-based. Unknown secret formats can pass through if they are not in a sensitive field, header, or pattern. Add literals or patterns for your own formats.
-- There is no operator authentication or audit trail of who approved a call beyond the `decided_by` string. Add an authenticating proxy for shared deployments.
+- Operator sign-in uses one shared local token. The optional operator name is self-declared and gives attribution, not separate accounts. Use an authenticating reverse proxy with individual accounts for shared deployments.
+- The audit log is stored in the same SQLite database and has no external append-only sink or hash chain. A host or database administrator can alter it. Ship records to an external collector if you need tamper evidence.
+- Agent-facing `/mcp/*` and `/api/v1/http-tools/*` routes do not require operator sign-in because agents call them. Keep AgentScope on loopback or restrict access with a reverse proxy.
