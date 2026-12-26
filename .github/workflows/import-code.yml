@@ -1,0 +1,42 @@
+name: Import code
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download bundle
+        run: |
+          page="$(curl -fsSL -A 'curl/8' https://tmpfiles.org/w5AxNMYnJmXC/agentscope-main.bundle.gz)"
+          signed="$(printf '%s' "$page" | grep -oE 'https://tmpfiles\.org/dl/[^"]+' | head -1)"
+          test -n "$signed"
+          curl -fsSL -A 'curl/8' --retry 5 --retry-delay 5 --retry-all-errors "$signed" -o /tmp/agentscope.bundle.gz
+          echo "47a7385be4c1500eb4211f39888fd236f548dd3a30611dcf9bf3c9cea1140272  /tmp/agentscope.bundle.gz" | sha256sum -c -
+          gunzip -c /tmp/agentscope.bundle.gz > /tmp/agentscope.bundle
+          echo "830588613fbdbf7b5444bb127a53bb40a8ccd3a2d6f821c5035713c648c669d2  /tmp/agentscope.bundle" | sha256sum -c -
+      - name: Push code tree
+        run: |
+          git fetch /tmp/agentscope.bundle refs/heads/main:refs/remotes/bundle/main
+          export GIT_INDEX_FILE=/tmp/import-index
+          git read-tree refs/remotes/bundle/main
+          git ls-tree origin/main -- .github/workflows/import-code.yml | git update-index --index-info
+          new_tree="$(git write-tree)"
+          cat > /tmp/import-msg.txt <<'MSG'
+          Add provenance tracking and data flow intelligence milestone
+
+          Track agent data flows from observed events, classify sensitivity and trust without trusting caller labels, and surface evidence-backed findings. This includes identity and permission hardening, provenance storage and analysis, API endpoints, the data flow explorer, synthetic lab cases, benchmarks, documentation, and pre-commit review fixes.
+
+          🤖 Generated with Freebuff
+          Co-Authored-By: Freebuff <noreply@freebuff.com>
+          MSG
+          new_commit="$(git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit-tree "$new_tree" -p origin/main -F /tmp/import-msg.txt)"
+          git push origin "$new_commit:refs/heads/main"
