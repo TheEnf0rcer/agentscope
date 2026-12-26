@@ -95,7 +95,8 @@ Persistent work tracker. Updated after every phase.
 - Review pass: YAML parse of `docker-compose.yml`, `.github/workflows/ci.yml`, `config/agentscope.yaml`, and `config/policy.yaml`; `bash -n scripts/*.sh`; `make help`: passed.
 - Review pass: Docker stages simulated outside Docker from a `.dockerignore`-filtered context (web `npm ci` + build, Go embed + `CGO_ENABLED=0` builds); the binary served health, static UI, seeded metrics, and a 10/10 lab run with read-only app files and a writable data directory.
 - Review pass: Playwright E2E was not rerun after the review edits because Chromium system libraries were not present in the restarted runner; e2e selectors were not changed.
-- Not executed: Docker image build and `docker compose up` (no Docker daemon in this workspace); GitHub Actions CI (no remote configured).
+- GitHub Actions CI on GitHub: passed on `main` (Go, web, and Playwright).
+- Not executed: Docker image build and `docker compose up` (no Docker daemon in this workspace).
 
 ## Known limitations / follow-ups
 
