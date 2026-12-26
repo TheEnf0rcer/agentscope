@@ -62,6 +62,15 @@ findings = get("/api/v1/findings?limit=1")
 print("findings total:", findings["total"])
 audit = get("/api/v1/audit?limit=1")
 print("audit entries:", audit["total"])
+export_req = urllib.request.Request(base + "/api/v1/audit/export?format=csv", headers={"Accept": "text/csv"})
+if token:
+    export_req.add_header("Authorization", "Bearer " + token)
+with urllib.request.urlopen(export_req, timeout=10) as resp:
+    ctype = resp.headers.get("Content-Type", "")
+    header = resp.readline().decode("utf-8", errors="replace").strip()
+if not ctype.startswith("text/csv") or header != "id,timestamp,actor,action,target_type,target_id,summary,details":
+    raise SystemExit(f"audit CSV export unexpected: content-type={ctype!r} header={header!r}")
+print("audit CSV export: ok")
 with urllib.request.urlopen(base + "/", timeout=10) as resp:
     body = resp.read().decode(errors="replace")
     if "AgentScope" not in body:

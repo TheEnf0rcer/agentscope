@@ -100,12 +100,15 @@ The dashboard and the operator API (`/api/v1/*`) need operator credentials. Heal
 - **Tokens for scripts:** send `Authorization: Bearer <token>`. For token calls, the audit actor is the `X-AgentScope-Operator` header (default: `operator`).
 - **Approvals:** the signed-in operator is recorded as `decided_by`. A `decided_by` value in the request body is ignored.
 - **Audit log:** the **Audit log** page (or `GET /api/v1/audit?action=&actor=&limit=&offset=`) lists sign-ins, sign-outs, approved and rejected calls, and successful or failed policy reloads with the actor, target, and details.
+- **Export:** the **Audit log** page has **Export JSON** and **Export CSV** buttons. Each export follows the selected action filter and downloads up to 5000 newest entries. Scripts can call `GET /api/v1/audit/export?format=json|csv&action=&actor=` with the operator token. The export does not write a new audit entry.
 - Set `AGENTSCOPE_AUTH_ENABLED=false` only for isolated local testing. In that mode the dashboard and API are open and the audit log still records `operator` as the actor.
 
 ```bash
 TOKEN="$(cat ./data/operator.token)"
 curl -sS http://127.0.0.1:8080/api/v1/dashboard -H "Authorization: Bearer $TOKEN"
 curl -sS http://127.0.0.1:8080/api/v1/audit?limit=20 -H "Authorization: Bearer $TOKEN"
+curl -sS "http://127.0.0.1:8080/api/v1/audit/export?format=csv&action=approval.approved" \
+  -H "Authorization: Bearer $TOKEN" -o agentscope-audit.csv
 ```
 
 ## Connect an MCP client
@@ -209,8 +212,8 @@ make smoke BASE_URL=http://127.0.0.1:8080   # needs curl and python3
 ```
 
 - Go unit tests cover config, redaction, tracing, policy, store, events, synthetic lab, mock MCP, operator auth, audit log storage, and seed idempotence.
-- Go integration tests in `internal/api` cover HTTP and stdio proxying, SSE streaming, policy blocks, approval approve/reject/timeout, header validation, stdio id remapping and concurrency, gateway redaction at rest, REST, WebSocket, exports, operator sign-in, and audit records for approvals and policy reloads.
-- Playwright tests in `web/e2e` start a fresh seeded server on `127.0.0.1:3100` with `.e2e-data` (fixed test-only operator token), then drive operator sign-in, the audit log, dashboard, traffic inspector, inventory, execution graph, policy simulator, validation lab, and findings exports in Chromium. Install the browser once with `cd web && npx playwright install --with-deps chromium` (the `--with-deps` step needs root; on CI it runs in the workflow).
+- Go integration tests in `internal/api` cover HTTP and stdio proxying, SSE streaming, policy blocks, approval approve/reject/timeout, header validation, stdio id remapping and concurrency, gateway redaction at rest, REST, WebSocket, exports, operator sign-in, audit records for approvals and policy reloads, and JSON/CSV audit exports.
+- Playwright tests in `web/e2e` start a fresh seeded server on `127.0.0.1:3100` with `.e2e-data` (fixed test-only operator token), then drive operator sign-in, the audit log with JSON and CSV exports, dashboard, traffic inspector, inventory, execution graph, policy simulator, validation lab, and findings exports in Chromium. Install the browser once with `cd web && npx playwright install --with-deps chromium` (the `--with-deps` step needs root; on CI it runs in the workflow).
 - `scripts/start-e2e-server.sh` wipes only `.e2e-data` and uses lab port `9191`; it never touches `./data`.
 
 The CI workflow in `.github/workflows/ci.yml` runs the Go, web, and Playwright checks on pushes to `main`, on pull requests, and on manual dispatch.

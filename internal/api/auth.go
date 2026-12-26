@@ -1,7 +1,9 @@
 package api
 
 import (
+	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -221,4 +223,114 @@ func (s *Server) handleAuditList(w http.ResponseWriter, r *http.Request) {
 		items = []domain.AuditEntry{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": total, "limit": limit, "offset": offset})
+}
+
+const auditExportLimit = 5000
+
+// collectAuditEntries pages through the audit log up to limit entries, newest first.
+func (s *Server) collectAuditEntries(ctx context.Context, f domain.AuditFilter, limit int) ([]domain.AuditEntry, error) {
+	out := []domain.AuditEntry{}
+	offset := 0
+	for len(out) < limit {
+		batch := 500
+		if remain := limit - len(out); remain < batch {
+			batch = remain
+		}
+		f.Limit, f.Offset = batch, offset
+		items, err := s.st.ListAuditEntries(ctx, f)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, items...)
+		if len(items) < batch {
+			break
+		}
+		offset += len(items)
+	}
+	return out, nil
+}
+
+// csvSafe neutralizes spreadsheet formulas: text cells that start with =, +, -, @, tab,
+// or carriage return get a leading apostrophe.
+func csvSafe(value string) string {
+	if value == "" {
+		return value
+	}
+	switch value[0] {
+	case '=', '+', '-', '@', '\t', '\r':
+		return "'" + value
+	}
+	return value
+}
+
+func auditExportFilename(format string, now time.Time) string {
+	return "agentscope-audit-" + now.UTC().Format("20060102T150405Z") + "." + format
+}
+
+func (s *Server) handleAuditExport(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	format := strings.ToLower(strings.TrimSpace(q.Get("format")))
+	if format == "" {
+		format = "json"
+	}
+	if format != "json" && format != "csv" {
+		apiError(w, http.StatusBadRequest, "invalid_request", "format must be json or csv")
+		return
+	}
+	action := strings.TrimSpace(q.Get("action"))
+	actor := strings.TrimSpace(q.Get("actor"))
+	if action != "" && !validAuditActions[action] {
+		apiError(w, http.StatusBadRequest, "invalid_request", "unknown action filter")
+		return
+	}
+	if len(actor) > 80 {
+		apiError(w, http.StatusBadRequest, "invalid_request", "actor filter is too long")
+		return
+	}
+	f := domain.AuditFilter{Action: action, Actor: actor}
+	items, err := s.collectAuditEntries(r.Context(), f, auditExportLimit)
+	if err != nil {
+		apiError(w, http.StatusInternalServerError, "internal_error", "Could not export audit log")
+		return
+	}
+	for i := range items {
+		if len(bytes.TrimSpace(items[i].Details)) == 0 {
+			items[i].Details = json.RawMessage("{}")
+		}
+	}
+	now := s.now()
+	filename := auditExportFilename(format, now)
+	if format == "json" {
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"exported_at": now, "total": len(items), "filters": map[string]any{"action": action, "actor": actor}, "items": items,
+		})
+		return
+	}
+	var buf bytes.Buffer
+	cw := csv.NewWriter(&buf)
+	if err := cw.Write([]string{"id", "timestamp", "actor", "action", "target_type", "target_id", "summary", "details"}); err != nil {
+		apiError(w, http.StatusInternalServerError, "internal_error", "Could not build audit export")
+		return
+	}
+	for _, e := range items {
+		row := []string{
+			csvSafe(e.ID), csvSafe(e.Timestamp.UTC().Format(time.RFC3339Nano)), csvSafe(e.Actor), csvSafe(e.Action),
+			csvSafe(e.TargetType), csvSafe(e.TargetID), csvSafe(e.Summary), csvSafe(string(e.Details)),
+		}
+		if err := cw.Write(row); err != nil {
+			apiError(w, http.StatusInternalServerError, "internal_error", "Could not build audit export")
+			return
+		}
+	}
+	cw.Flush()
+	if err := cw.Error(); err != nil {
+		apiError(w, http.StatusInternalServerError, "internal_error", "Could not build audit export")
+		return
+	}
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
 }

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -1789,5 +1790,179 @@ func TestAuditLogRecordsApprovalsAndPolicyChanges(t *testing.T) {
 	pol := a.do(t, http.MethodGet, "/api/v1/policy", nil, nil)
 	if pol.Status != 200 || decodeJSON(t, pol.Body)["mode"] != "enforce" {
 		t.Fatalf("policy after failed reload = %d %s", pol.Status, pol.Body)
+	}
+}
+
+func readAuditCSV(t *testing.T, body []byte) [][]string {
+	t.Helper()
+	records, err := csv.NewReader(bytes.NewReader(body)).ReadAll()
+	if err != nil {
+		t.Fatalf("parse CSV: %v\n%s", err, body)
+	}
+	return records
+}
+
+var auditCSVHeader = []string{"id", "timestamp", "actor", "action", "target_type", "target_id", "summary", "details"}
+
+func TestAuditExportJSONAndCSV(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+	entries := []*domain.AuditEntry{
+		{ID: "aud_exp_1", Timestamp: base, Actor: "alice", Action: domain.AuditApprovalApproved, TargetType: "approval", TargetID: "apr_1",
+			Summary: "Approved call email.send_email", Details: json.RawMessage(`{"tool_name":"email.send_email","note":"ok, \"quoted\"\nline2"}`)},
+		{ID: "aud_exp_2", Timestamp: base.Add(time.Minute), Actor: "bob", Action: domain.AuditPolicyReloaded, TargetType: "policy", TargetID: "policy.yaml",
+			Summary: "Reloaded policy", Details: json.RawMessage(`{"mode":"enforce"}`)},
+		{ID: "aud_exp_3", Timestamp: base.Add(2 * time.Minute), Actor: "=cmd", Action: domain.AuditLogin, TargetType: "operator", TargetID: "=cmd",
+			Summary: "+SUM(1,2)"},
+	}
+	for _, e := range entries {
+		if err := a.st.CreateAuditEntry(ctx, e); err != nil {
+			t.Fatalf("seed audit entry %s: %v", e.ID, err)
+		}
+	}
+
+	// Export requires operator credentials.
+	if r := a.doNoAuth(t, http.MethodGet, "/api/v1/audit/export?format=json", nil, nil); r.Status != http.StatusUnauthorized {
+		t.Fatalf("export without auth = %d", r.Status)
+	}
+
+	// Default format is JSON with a download filename and filter echo.
+	def := a.do(t, http.MethodGet, "/api/v1/audit/export", nil, nil)
+	if def.Status != 200 || !strings.HasPrefix(def.Header.Get("Content-Type"), "application/json") {
+		t.Fatalf("default export = %d ct=%q", def.Status, def.Header.Get("Content-Type"))
+	}
+	cd := def.Header.Get("Content-Disposition")
+	if !strings.HasPrefix(cd, `attachment; filename="agentscope-audit-`) || !strings.HasSuffix(cd, `.json"`) {
+		t.Fatalf("JSON Content-Disposition = %q", cd)
+	}
+	jm := decodeJSON(t, def.Body)
+	if jm["exported_at"] == nil || jm["total"].(float64) != 3 {
+		t.Fatalf("JSON export header = %v", jm)
+	}
+	jf := jm["filters"].(map[string]any)
+	if jf["action"] != "" || jf["actor"] != "" {
+		t.Fatalf("JSON export filters = %v", jf)
+	}
+	jItems := jm["items"].([]any)
+	if len(jItems) != 3 {
+		t.Fatalf("JSON export items = %d", len(jItems))
+	}
+	if jItems[0].(map[string]any)["id"] != "aud_exp_3" || jItems[2].(map[string]any)["id"] != "aud_exp_1" {
+		t.Fatalf("JSON export order = %v", jItems)
+	}
+	firstDetails := jItems[2].(map[string]any)["details"].(map[string]any)
+	if firstDetails["tool_name"] != "email.send_email" || firstDetails["note"] != "ok, \"quoted\"\nline2" {
+		t.Fatalf("JSON export details = %v", firstDetails)
+	}
+	if jItems[0].(map[string]any)["details"].(map[string]any) == nil {
+		t.Fatalf("empty details were not exported as an object: %v", jItems[0])
+	}
+
+	// Filtered JSON export echoes the filters and returns only matching rows.
+	filtered := a.do(t, http.MethodGet, "/api/v1/audit/export?format=json&action=approval.approved&actor=alice", nil, nil)
+	fm := decodeJSON(t, filtered.Body)
+	if filtered.Status != 200 || fm["total"].(float64) != 1 {
+		t.Fatalf("filtered JSON export = %d %s", filtered.Status, filtered.Body)
+	}
+	if fItems := fm["items"].([]any); len(fItems) != 1 || fItems[0].(map[string]any)["id"] != "aud_exp_1" {
+		t.Fatalf("filtered JSON items = %v", fm["items"])
+	}
+	ff := fm["filters"].(map[string]any)
+	if ff["action"] != "approval.approved" || ff["actor"] != "alice" {
+		t.Fatalf("filtered JSON filters = %v", ff)
+	}
+
+	// CSV export: header, newest-first rows, JSON details, quoting, and formula protection.
+	csvRes := a.do(t, http.MethodGet, "/api/v1/audit/export?format=csv", nil, nil)
+	if csvRes.Status != 200 || csvRes.Header.Get("Content-Type") != "text/csv; charset=utf-8" || csvRes.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("CSV export headers = %d %q %q", csvRes.Status, csvRes.Header.Get("Content-Type"), csvRes.Header.Get("Cache-Control"))
+	}
+	ccd := csvRes.Header.Get("Content-Disposition")
+	if !strings.HasPrefix(ccd, `attachment; filename="agentscope-audit-`) || !strings.HasSuffix(ccd, `.csv"`) {
+		t.Fatalf("CSV Content-Disposition = %q", ccd)
+	}
+	records := readAuditCSV(t, csvRes.Body)
+	if len(records) != 4 {
+		t.Fatalf("CSV record count = %d, want 4\n%s", len(records), csvRes.Body)
+	}
+	for i, h := range auditCSVHeader {
+		if records[0][i] != h {
+			t.Fatalf("CSV header = %v", records[0])
+		}
+	}
+	row3 := records[1]
+	if row3[0] != "aud_exp_3" || row3[2] != "'=cmd" || row3[3] != domain.AuditLogin || row3[5] != "'=cmd" || row3[6] != "'+SUM(1,2)" || row3[7] != "{}" {
+		t.Fatalf("CSV formula-protected row = %v", row3)
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, row3[1]); err != nil || !ts.Equal(base.Add(2*time.Minute)) {
+		t.Fatalf("CSV timestamp = %q err=%v", row3[1], err)
+	}
+	row1 := records[3]
+	if row1[0] != "aud_exp_1" || row1[1] != base.Format(time.RFC3339Nano) || row1[2] != "alice" || row1[3] != domain.AuditApprovalApproved || row1[4] != "approval" || row1[5] != "apr_1" || row1[6] != "Approved call email.send_email" {
+		t.Fatalf("CSV first entry row = %v", row1)
+	}
+	var csvDetails map[string]any
+	if err := json.Unmarshal([]byte(row1[7]), &csvDetails); err != nil || csvDetails["note"] != "ok, \"quoted\"\nline2" || csvDetails["tool_name"] != "email.send_email" {
+		t.Fatalf("CSV details cell = %q err=%v", row1[7], err)
+	}
+	if records[2][0] != "aud_exp_2" || records[2][3] != domain.AuditPolicyReloaded {
+		t.Fatalf("CSV second row = %v", records[2])
+	}
+
+	// Filters apply to CSV exports; an empty result still has the header row.
+	csvFiltered := a.do(t, http.MethodGet, "/api/v1/audit/export?format=csv&action=policy.reloaded", nil, nil)
+	frecs := readAuditCSV(t, csvFiltered.Body)
+	if len(frecs) != 2 || frecs[1][0] != "aud_exp_2" {
+		t.Fatalf("filtered CSV = %v", frecs)
+	}
+	csvEmpty := a.do(t, http.MethodGet, "/api/v1/audit/export?format=csv&actor=nobody", nil, nil)
+	erecs := readAuditCSV(t, csvEmpty.Body)
+	if len(erecs) != 1 || erecs[0][0] != "id" {
+		t.Fatalf("empty CSV = %v", erecs)
+	}
+
+	// Invalid parameters return 400.
+	for _, path := range []string{
+		"/api/v1/audit/export?format=xml",
+		"/api/v1/audit/export?format=csv&action=not.real",
+		"/api/v1/audit/export?format=json&actor=" + strings.Repeat("a", 81),
+	} {
+		r := a.do(t, http.MethodGet, path, nil, nil)
+		if r.Status != http.StatusBadRequest || decodeJSON(t, r.Body)["error"].(map[string]any)["code"] != "invalid_request" {
+			t.Fatalf("export %s = %d %s", path, r.Status, r.Body)
+		}
+	}
+}
+
+func TestAuditExportPagesBeyondOneBatch(t *testing.T) {
+	a := newTestApp(t)
+	ctx := context.Background()
+	base := time.Date(2026, 12, 26, 9, 0, 0, 0, time.UTC)
+	const total = 505
+	for i := 0; i < total; i++ {
+		e := &domain.AuditEntry{
+			ID: fmt.Sprintf("aud_page_%04d", i), Timestamp: base.Add(time.Duration(i) * time.Second),
+			Actor: "alice", Action: domain.AuditApprovalApproved, TargetType: "approval", TargetID: fmt.Sprintf("apr_%04d", i),
+			Summary: "Approved call", Details: json.RawMessage(`{}`),
+		}
+		if err := a.st.CreateAuditEntry(ctx, e); err != nil {
+			t.Fatalf("seed audit entry %d: %v", i, err)
+		}
+	}
+	res := a.do(t, http.MethodGet, "/api/v1/audit/export?format=csv", nil, nil)
+	if res.Status != 200 {
+		t.Fatalf("export status = %d %s", res.Status, res.Body)
+	}
+	records := readAuditCSV(t, res.Body)
+	if len(records) != total+1 {
+		t.Fatalf("paged CSV records = %d, want %d", len(records), total+1)
+	}
+	if records[1][0] != fmt.Sprintf("aud_page_%04d", total-1) || records[total][0] != "aud_page_0000" {
+		t.Fatalf("paged CSV order = first %q last %q", records[1][0], records[total][0])
+	}
+	jm := decodeJSON(t, a.do(t, http.MethodGet, "/api/v1/audit/export?format=json", nil, nil).Body)
+	if jm["total"].(float64) != total || len(jm["items"].([]any)) != total {
+		t.Fatalf("paged JSON total=%v items=%d", jm["total"], len(jm["items"].([]any)))
 	}
 }

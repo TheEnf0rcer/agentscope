@@ -534,3 +534,29 @@ Order is newest first. Unknown `action` values return 400. `details` shapes:
 | `auth.login` / `auth.logout` | `operator` | `operator` (and `session_expires_at` for sign-in) |
 
 Audit entries are append-only through the API; there is no update or delete endpoint. A failed audit write is logged and does not roll back the approval or policy reload. The traffic janitor does not prune the audit log.
+
+### `GET /api/v1/audit/export`
+
+Downloads the audit log as an attachment. Requires operator credentials (bearer token or session cookie).
+
+Query: `format` (`json` default, or `csv`), `action` (optional; same values as `GET /api/v1/audit`), `actor` (optional). Response headers include `Content-Disposition: attachment; filename="agentscope-audit-<UTC timestamp>.json"` (or `.csv`) and `Cache-Control: no-store`. Exports include at most 5000 entries, newest first, and respect both filters. The export is read-only and does not append an audit entry. An unknown `format` or `action`, or an `actor` longer than 80 characters, returns 400.
+
+JSON response:
+
+```json
+{
+  "exported_at": "2026-12-26T12:00:00Z",
+  "total": 1,
+  "filters": {"action": "approval.approved", "actor": "alice"},
+  "items": [AuditEntry]
+}
+```
+
+CSV response (`Content-Type: text/csv; charset=utf-8`): one header row and one row per entry, in the same order as JSON. Timestamps use RFC3339 UTC and `details` is a JSON object encoded as one cell.
+
+```csv
+id,timestamp,actor,action,target_type,target_id,summary,details
+aud_...,2026-12-26T12:00:00Z,alice,approval.approved,approval,apr_...,Approved call email.send_email,"{""approval_id"":""apr_..."",""decision"":""approved""}"
+```
+
+The header row is always present, even for an empty export. Text cells that start with `=`, `+`, `-`, `@`, tab, or carriage return get a leading apostrophe so spreadsheet programs do not run them as formulas. Audit exports contain operator names, notes, and policy hashes; store the files with the same care as the SQLite database.

@@ -89,6 +89,41 @@ test.describe("AgentScope workbench", () => {
     expect(errors).toEqual([]);
   });
 
+  test("audit log exports JSON and CSV files that respect the action filter", async ({ page }) => {
+    const errors = trackPageErrors(page);
+    await page.goto("/audit");
+    await expect(page.getByRole("heading", { name: "Audit log" })).toBeVisible();
+
+    // Sign-in entries exist because each test signs in first; filter to them.
+    await page.getByRole("button", { name: "Sign-ins" }).click();
+    await expect(page.locator('tr[aria-label^="Audit entry auth.login"]').first()).toBeVisible();
+
+    // Export JSON: attachment with the active filter echoed and only sign-in entries.
+    const jsonDownloadPromise = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Export JSON" }).click();
+    const jsonDownload = await jsonDownloadPromise;
+    expect(jsonDownload.suggestedFilename()).toMatch(/^agentscope-audit-.*\.json$/);
+    const report = JSON.parse(await fs.readFile(await jsonDownload.path(), "utf8"));
+    expect(report.filters.action).toBe("auth.login");
+    expect(report.total).toBeGreaterThanOrEqual(1);
+    expect(report.items.length).toBe(report.total);
+    expect(report.items.every((item: { action?: string }) => item.action === "auth.login")).toBe(true);
+    expect(report.items.some((item: { actor?: string; target_type?: string }) => item.actor === E2E_OPERATOR && item.target_type === "operator")).toBe(true);
+
+    // Export CSV: header row plus one data row per entry; filter applied.
+    const csvDownloadPromise = page.waitForEvent("download");
+    await page.getByRole("button", { name: "Export CSV" }).click();
+    const csvDownload = await csvDownloadPromise;
+    expect(csvDownload.suggestedFilename()).toMatch(/^agentscope-audit-.*\.csv$/);
+    const csvRaw = await fs.readFile(await csvDownload.path(), "utf8");
+    const lines = csvRaw.trim().split("\n");
+    expect(lines[0]).toBe("id,timestamp,actor,action,target_type,target_id,summary,details");
+    expect(lines.length).toBe(report.total + 1);
+    expect(lines.some((line) => line.includes("auth.login") && line.includes(E2E_OPERATOR))).toBe(true);
+
+    expect(errors).toEqual([]);
+  });
+
   test("traffic inspector filters, inspects redacted headers and exports JSON", async ({ page }) => {
     const errors = trackPageErrors(page);
     await page.goto("/traffic");

@@ -95,6 +95,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/v1/auth/login", only("POST", s.handleAuthLogin))
 	mux.HandleFunc("/api/v1/auth/logout", only("POST", s.handleAuthLogout))
 	mux.HandleFunc("/api/v1/audit", only("GET", s.handleAuditList))
+	mux.HandleFunc("/api/v1/audit/export", only("GET", s.handleAuditExport))
 	mux.HandleFunc("/api/v1/dashboard", only("GET", s.handleDashboard))
 	mux.HandleFunc("/api/v1/traffic", only("GET", s.handleTrafficList))
 	mux.HandleFunc("/api/v1/traffic/export", only("GET", s.handleTrafficExport))

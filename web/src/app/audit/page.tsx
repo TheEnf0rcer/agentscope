@@ -1,13 +1,13 @@
 "use client";
 
 import { useState } from "react";
-import { RefreshCw, ScrollText } from "lucide-react";
+import { Download, FileJson, RefreshCw, ScrollText } from "lucide-react";
 import { PageHeader } from "@/components/page-header";
 import { EmptyState, ErrorBanner, Spinner } from "@/components/states";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api } from "@/lib/api";
+import { api, downloadExport, errorMessage } from "@/lib/api";
 import { formatTime, formatTimestamp } from "@/lib/format";
 import { useLoader } from "@/lib/hooks";
 import type { AuditEntry } from "@/lib/types";
@@ -57,6 +57,8 @@ function detailLine(entry: AuditEntry): string {
 
 export default function AuditPage() {
   const [action, setAction] = useState("all");
+  const [exporting, setExporting] = useState<"json" | "csv" | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
   const { data, error, loading, refreshing, reload, retry } = useLoader(
     (signal) => api.audit({ action: action === "all" ? undefined : action, limit: 200 }, signal),
     [action],
@@ -64,6 +66,23 @@ export default function AuditPage() {
   );
   useLiveRefresh(reload, ["audit.created", "approval.updated", "policy.updated"], 400);
   const items = data?.items ?? [];
+
+  const runExport = async (format: "json" | "csv") => {
+    setExporting(format);
+    setExportError(null);
+    try {
+      const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
+      await downloadExport(
+        "/api/v1/audit/export",
+        { format, action: action === "all" ? undefined : action },
+        `agentscope-audit-${stamp}.${format}`,
+      );
+    } catch (err) {
+      setExportError(errorMessage(err));
+    } finally {
+      setExporting(null);
+    }
+  };
 
   return (
     <div>
@@ -73,13 +92,24 @@ export default function AuditPage() {
         title="Audit log"
         description="Who approved or rejected calls, who changed the policy, and who signed in. Entries are stored by the local backend."
         actions={
-          <Button variant="outline" size="sm" onClick={reload} disabled={refreshing || loading} aria-label="Refresh audit log">
-            <RefreshCw className={refreshing ? "animate-spin" : ""} />
-            Refresh
-          </Button>
+          <>
+            <Button variant="outline" size="sm" onClick={reload} disabled={refreshing || loading} aria-label="Refresh audit log">
+              <RefreshCw className={refreshing ? "animate-spin" : ""} />
+              Refresh
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => void runExport("json")} disabled={exporting !== null}>
+              {exporting === "json" ? <Spinner /> : <FileJson />}
+              Export JSON
+            </Button>
+            <Button size="sm" onClick={() => void runExport("csv")} disabled={exporting !== null}>
+              {exporting === "csv" ? <Spinner /> : <Download />}
+              Export CSV
+            </Button>
+          </>
         }
       />
 
+      {exportError && <ErrorBanner message={exportError} title="Export failed" className="mb-5" />}
       {error && <ErrorBanner message={error} onRetry={retry} className="mb-5" title="Could not load the audit log" />}
 
       <Card>
@@ -108,6 +138,7 @@ export default function AuditPage() {
               </button>
             ))}
           </div>
+          <p className="text-[11px] text-slate-500">Exports include up to 5000 newest entries and follow the selected action filter.</p>
         </CardHeader>
         <CardContent>
           {loading && !data ? (

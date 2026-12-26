@@ -81,6 +81,7 @@ The synthetic lab binds to loopback. Its mock MCP server uses the official Go SD
 - Prefer `AGENTSCOPE_OPERATOR_TOKEN` from your secret store for shared or scripted use. Do not put the token in `config/agentscope.yaml`, shell history, or logs.
 - Set `AGENTSCOPE_AUTH_ENABLED=false` only for isolated local testing; the startup log warns when sign-in is disabled.
 - Use a long random token (the generated token has 256 bits of entropy) and sign out on shared workstations. Sessions last `auth.session_ttl` (default 12 hours).
+- Audit exports (JSON and CSV) contain operator names, notes, and policy hashes in plain files. Store downloaded exports with the same care as the SQLite database.
 - Restrict filesystem permissions on the SQLite database, exports, and `.env` files. Even with redaction, captured metadata can be sensitive.
 - Store upstream credentials in host environment variables and reference them with `headers_from_env`. Never commit them to `config/agentscope.yaml` or `policy.yaml`.
 - Keep `capture.retention_days` and `capture.max_rows` small. Set `capture.enabled=false` to record metadata without bodies if you do not need payloads.

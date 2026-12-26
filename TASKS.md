@@ -90,6 +90,7 @@ Persistent work tracker. Updated after every phase.
 - [x] Audit log store table, `GET /api/v1/audit`, and dashboard Audit log page with action filters and live refresh
 - [x] Tests: auth package, store audit log, config auth env/validation, API auth gate and audit records, Playwright sign-in and audit assertions
 - [x] Docs and examples updated (README, API, SECURITY, DATABASE, .env.example, docker-compose.yml, smoke script)
+- [x] Audit log export as JSON and CSV (`GET /api/v1/audit/export` and Audit log page buttons), with tests and docs
 
 ## Verification log
 
@@ -107,6 +108,7 @@ Persistent work tracker. Updated after every phase.
 - Review pass: Playwright E2E was not rerun after the review edits because Chromium system libraries were not present in the restarted runner; e2e selectors were not changed.
 - GitHub Actions CI on GitHub: passed on `main` (Go, web, and Playwright).
 - Operator sign-in and audit log: `gofmt -l cmd internal` clean; `go vet ./...` passed; `go test ./... -count=1` all packages passed (new auth, store audit, config auth, and API auth/audit tests); `npm run typecheck` and `npm run build` in `web/` passed; `npx playwright test` 8 passed on Chromium (new sign-in gate and audit log checks); `scripts/smoke.sh` passed against a fresh server with a generated operator token (anonymous dashboard returns 401).
+- Audit export: `gofmt -l cmd internal` clean; `go vet ./...` passed; `go test ./... -count=1` all packages passed, including JSON/CSV export tests (default format, filters, CSV quoting, formula protection, empty export, paging past 500 rows, invalid parameters); `npm run typecheck` and `npm run build` passed; `npx playwright test` 9 passed, including the filtered Export JSON and Export CSV downloads; `scripts/smoke.sh` verified the CSV export headers; the preview server was rebuilt, restarted, and checked.
 - Not executed: Docker image build and `docker compose up` (no Docker daemon in this workspace).
 
 ## Known limitations / follow-ups
